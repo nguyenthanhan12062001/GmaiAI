@@ -1,0 +1,6 @@
+{
+  "name": "MailAI",
+  "description": "Ứng dụng Gmail Client đa tài khoản tích hợp Trợ lý AI thông minh (Gemini và Kilo Free), kiến trúc đa module và quản lý phiên bản/workflow GitHub độc lập.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "activeChannel": "beta",
+  "minSupportedVersionCode": 1,
+  "stable": {
+    "versionName": "1.0.0",
+    "versionCode": 1,
+    "status": "unreleased",
+    "releaseTag": "v1.0.0",
+    "releaseDate": "",
+    "releaseNotes": [
+      "Khởi tạo MailAI v1.0.0: Gmail client đa tài khoản, giao diện tối Material 3, Trợ lý AI đa nhà cung cấp."
+    ]
+  },
+  "beta": {
+    "versionName": "1.0.0-beta.1",
+    "versionCode": 1,
+    "status": "draft",
+    "releaseTag": "v1.0.0-beta.1",
+    "releaseDate": "2026-12-24",
+    "releaseNotes": [
+      "Bản Beta đầu tiên của MailAI (com.nexo.mailai).",
+      "Hỗ trợ đa tài khoản Gmail qua OAuth2 (gmail.modify), hàng đợi gửi offline (Outbox), WebView sandboxed.",
+      "Tích hợp Trợ lý AI (Gemini qua Firebase AI Logic & Kilo Free Gateway tùy chọn) với 3 tầng tool calling, Antigravity activity UX, AndroidHarness và pattern OpenCode."
+    ]
+  },
+  "history": [
+    {
+      "channel": "beta",
+      "versionName": "1.0.0-beta.1",
+      "versionCode": 1,
+      "releaseTag": "v1.0.0-beta.1",
+      "releaseDate": "2026-12-24",
+      "status": "draft",
+      "commitRef": "HEAD",
+      "notes": [
+        "Bản khởi tạo đầu tiên."
+      ]
+    }
+  ]
+}

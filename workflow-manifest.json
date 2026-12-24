@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "workflowVersion": "wf-v1.0.0",
+  "tagPrefix": "wf-v",
+  "trackedPaths": [
+    ".github/workflows/",
+    "workflow-manifest.json",
+    "scripts/validate_workflows.py",
+    "scripts/rollback_workflow.sh",
+    "scripts/write_provenance.py",
+    "gradle/ci-signing.init.gradle.kts"
+  ],
+  "bumpPolicy": {
+    "patch": "Sửa lỗi nhỏ, comment, tinh chỉnh log hoặc tài liệu không đổi hành vi đầu ra.",
+    "minor": "Bổ sung job/step/check mới tương thích ngược với cấu hình source trước đó.",
+    "major": "Thay đổi phá vỡ tương thích: đổi input/output reusable workflow, secrets bắt buộc, quy trình ký hoặc cách phát hành."
+  },
+  "milestoneRule": "Không bắt buộc bump wf-v cho mọi sửa YAML nhỏ; chỉ gắn tag Git wf-vX.Y.Z cho thay đổi Minor hoặc Major ảnh hưởng đến quy trình CI/CD và Release.",
+  "requiredSecrets": [
+    "RELEASE_KEYSTORE_BASE64",
+    "RELEASE_STORE_PASSWORD",
+    "RELEASE_KEY_PASSWORD",
+    "RELEASE_KEY_ALIAS"
+  ],
+  "workflows": [
+    {
+      "file": ".github/workflows/validate.yml",
+      "role": "validation",
+      "reusable": false
+    },
+    {
+      "file": ".github/workflows/ci.yml",
+      "role": "ci",
+      "reusable": false
+    },
+    {
+      "file": ".github/workflows/build-android.yml",
+      "role": "build",
+      "reusable": true
+    },
+    {
+      "file": ".github/workflows/release-beta.yml",
+      "role": "release-beta",
+      "reusable": false
+    },
+    {
+      "file": ".github/workflows/release-stable.yml",
+      "role": "release-stable",
+      "reusable": false
+    }
+  ],
+  "history": [
+    {
+      "version": "wf-v1.0.0",
+      "date": "2026-12-24",
+      "type": "major",
+      "summary": "Khởi tạo hệ thống vòng đời Workflow độc lập tách biệt CI, Validation, Reusable Build, Beta Release và Stable Release."
+    }
+  ]
+}

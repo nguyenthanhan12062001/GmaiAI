@@ -1,0 +1,276 @@
+package com.nexo.mailai.core.database
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import androidx.room.Transaction
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface AccountDao {
+  @Query("SELECT * FROM accounts ORDER BY addedAt ASC")
+  fun observeAccounts(): Flow<List<AccountEntity>>
+
+  @Query("SELECT * FROM accounts ORDER BY addedAt ASC")
+  suspend fun getAccounts(): List<AccountEntity>
+
+  @Query("SELECT * FROM accounts WHERE isActive = 1 LIMIT 1")
+  fun observeActiveAccount(): Flow<AccountEntity?>
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsert(account: AccountEntity)
+
+  @Query("UPDATE accounts SET isActive = (accountId = :accountId)")
+  suspend fun setActive(accountId: String)
+
+  @Query("DELETE FROM accounts WHERE accountId = :accountId")
+  suspend fun deleteById(accountId: String)
+
+  @Query("UPDATE chat_conversations SET accountId = :toAccountId WHERE accountId = :fromAccountId")
+  suspend fun migrateConversationsAccount(fromAccountId: String, toAccountId: String)
+
+  @Query("UPDATE chat_messages SET accountId = :toAccountId WHERE accountId = :fromAccountId")
+  suspend fun migrateMessagesAccount(fromAccountId: String, toAccountId: String)
+
+  @Query("UPDATE ai_memories SET accountId = :toAccountId WHERE accountId = :fromAccountId")
+  suspend fun migrateMemoriesAccount(fromAccountId: String, toAccountId: String)
+
+  @Query("UPDATE reminders SET accountId = :toAccountId WHERE accountId = :fromAccountId")
+  suspend fun migrateRemindersAccount(fromAccountId: String, toAccountId: String)
+
+  @Transaction
+  suspend fun upsertAndMigrateGuestData(
+    account: AccountEntity,
+    makeActive: Boolean,
+    guestAccountId: String,
+  ) {
+    if (account.accountId != guestAccountId) {
+      migrateConversationsAccount(guestAccountId, account.accountId)
+      migrateMessagesAccount(guestAccountId, account.accountId)
+      migrateMemoriesAccount(guestAccountId, account.accountId)
+      migrateRemindersAccount(guestAccountId, account.accountId)
+    }
+    upsert(account)
+    if (makeActive) {
+      setActive(account.accountId)
+    }
+  }
+}
+
+@Dao
+interface MailDao {
+  @Query(
+    """SELECT * FROM mail_threads WHERE accountId = :accountId AND folderKey = :folderKey
+       ORDER BY timestampMs DESC""",
+  )
+  fun observeThreads(accountId: String, folderKey: String): Flow<List<MailThreadEntity>>
+
+  @Query(
+    """SELECT * FROM mail_threads WHERE accountId = :accountId
+       ORDER BY timestampMs DESC""",
+  )
+  fun observeAllThreads(accountId: String): Flow<List<MailThreadEntity>>
+
+  @Query(
+    """SELECT * FROM mail_threads WHERE accountId = :accountId AND threadId = :threadId LIMIT 1""",
+  )
+  suspend fun getThread(accountId: String, threadId: String): MailThreadEntity?
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertThreads(threads: List<MailThreadEntity>)
+
+  @Query("DELETE FROM mail_threads WHERE accountId = :accountId AND folderKey = :folderKey")
+  suspend fun clearFolder(accountId: String, folderKey: String)
+
+  @Query("DELETE FROM mail_threads WHERE accountId = :accountId")
+  suspend fun clearAccount(accountId: String)
+
+  @Query(
+    """UPDATE mail_threads SET isUnread = :isUnread
+       WHERE accountId = :accountId AND threadId = :threadId""",
+  )
+  suspend fun setUnread(accountId: String, threadId: String, isUnread: Boolean)
+
+  @Query(
+    """UPDATE mail_threads SET isStarred = :isStarred
+       WHERE accountId = :accountId AND threadId = :threadId""",
+  )
+  suspend fun setStarred(accountId: String, threadId: String, isStarred: Boolean)
+
+  @Query(
+    """UPDATE mail_threads SET cachedAiSummary = :summary, cachedAiSummaryAtMs = :timestampMs
+       WHERE accountId = :accountId AND threadId = :threadId""",
+  )
+  suspend fun saveAiSummary(accountId: String, threadId: String, summary: String, timestampMs: Long)
+
+  @Query("DELETE FROM mail_threads WHERE accountId = :accountId AND threadId = :threadId")
+  suspend fun deleteThread(accountId: String, threadId: String)
+
+  @Query("SELECT * FROM mail_labels WHERE accountId = :accountId ORDER BY type DESC, name ASC")
+  fun observeLabels(accountId: String): Flow<List<MailLabelEntity>>
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertLabels(labels: List<MailLabelEntity>)
+
+  @Query("DELETE FROM mail_labels WHERE accountId = :accountId")
+  suspend fun clearLabels(accountId: String)
+}
+
+@Dao
+interface OutboxDao {
+  @Query("SELECT * FROM outbox WHERE accountId = :accountId ORDER BY createdAtMs DESC")
+  fun observeOutbox(accountId: String): Flow<List<OutboxEntity>>
+
+  @Query("SELECT COUNT(*) FROM outbox WHERE accountId = :accountId AND status != 'SENT'")
+  fun observePendingCount(accountId: String): Flow<Int>
+
+  @Query("SELECT * FROM outbox WHERE accountId = :accountId AND status IN ('PENDING', 'FAILED') ORDER BY createdAtMs ASC")
+  suspend fun getPendingItems(accountId: String): List<OutboxEntity>
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsert(item: OutboxEntity)
+
+  @Query("DELETE FROM outbox WHERE id = :id")
+  suspend fun deleteById(id: String)
+
+  @Query("DELETE FROM outbox WHERE accountId = :accountId")
+  suspend fun clearAccount(accountId: String)
+}
+
+@Dao
+interface ChatDao {
+  @Query(
+    """SELECT * FROM chat_conversations WHERE accountId = :accountId
+       ORDER BY isPinned DESC, updatedAtMs DESC""",
+  )
+  fun observeConversations(accountId: String): Flow<List<ChatConversationEntity>>
+
+  @Query(
+    """SELECT * FROM chat_conversations WHERE accountId = :accountId
+       ORDER BY updatedAtMs DESC LIMIT :limit""",
+  )
+  suspend fun getRecentConversations(accountId: String, limit: Int): List<ChatConversationEntity>
+
+  @Query(
+    """SELECT * FROM chat_conversations WHERE accountId = :accountId
+       AND title LIKE '%' || :query || '%' ESCAPE '\'
+       ORDER BY updatedAtMs DESC LIMIT :limit""",
+  )
+  suspend fun searchConversationsByTitle(accountId: String, query: String, limit: Int): List<ChatConversationEntity>
+
+  @Query(
+    """SELECT * FROM chat_messages WHERE accountId = :accountId
+       AND isSystemNotice = 0 AND content LIKE '%' || :query || '%' ESCAPE '\'
+       ORDER BY createdAtMs DESC LIMIT :limit""",
+  )
+  suspend fun searchMessagesByContent(accountId: String, query: String, limit: Int): List<ChatMessageEntity>
+
+  @Query("SELECT * FROM chat_conversations WHERE id = :id LIMIT 1")
+  suspend fun getConversation(id: String): ChatConversationEntity?
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertConversation(entity: ChatConversationEntity)
+
+  @Query("UPDATE chat_conversations SET title = :title, updatedAtMs = :updatedAtMs WHERE id = :id")
+  suspend fun renameConversation(id: String, title: String, updatedAtMs: Long)
+
+  @Query("UPDATE chat_conversations SET isPinned = :pinned WHERE id = :id")
+  suspend fun setPinned(id: String, pinned: Boolean)
+
+  @Query("UPDATE chat_conversations SET compactSummary = :summary WHERE id = :id")
+  suspend fun saveCompactSummary(id: String, summary: String)
+
+  @Query("UPDATE chat_conversations SET taskStatus = :status, taskPauseReason = :reason WHERE id = :id")
+  suspend fun updateTaskState(id: String, status: String, reason: String?)
+
+  @Query("UPDATE chat_conversations SET taskStatus = 'interrupted', taskPauseReason = 'Tác vụ bị gián đoạn trước khi hoàn tất.' WHERE taskStatus = 'running'")
+  suspend fun markRunningTasksInterrupted()
+
+  @Query("DELETE FROM chat_conversations WHERE id = :id")
+  suspend fun deleteConversation(id: String)
+
+  @Query("DELETE FROM chat_messages WHERE conversationId = :conversationId")
+  suspend fun deleteMessagesForConversation(conversationId: String)
+
+  @Query("SELECT * FROM chat_messages WHERE conversationId = :conversationId ORDER BY createdAtMs ASC")
+  fun observeMessages(conversationId: String): Flow<List<ChatMessageEntity>>
+
+  @Query("SELECT * FROM chat_messages WHERE conversationId = :conversationId ORDER BY createdAtMs ASC")
+  suspend fun getMessages(conversationId: String): List<ChatMessageEntity>
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertMessage(entity: ChatMessageEntity)
+
+  @Query("DELETE FROM chat_messages WHERE id = :id")
+  suspend fun deleteMessage(id: String)
+
+  @Query("DELETE FROM chat_messages WHERE conversationId = :conversationId AND createdAtMs >= :fromMs")
+  suspend fun deleteMessagesFrom(conversationId: String, fromMs: Long)
+
+  @Query("SELECT * FROM ai_memories WHERE accountId = :accountId ORDER BY isPinned DESC, isEnabled DESC, updatedAtMs DESC")
+  fun observeMemories(accountId: String): Flow<List<AiMemoryEntity>>
+
+  @Query("SELECT * FROM ai_memories WHERE accountId = :accountId ORDER BY isPinned DESC, isEnabled DESC, updatedAtMs DESC")
+  suspend fun getMemories(accountId: String): List<AiMemoryEntity>
+
+  @Query("SELECT * FROM ai_memories WHERE id = :id LIMIT 1")
+  suspend fun getMemory(id: String): AiMemoryEntity?
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertMemory(memory: AiMemoryEntity)
+
+  @Query("UPDATE ai_memories SET isEnabled = :enabled WHERE id = :id")
+  suspend fun setMemoryEnabled(id: String, enabled: Boolean)
+
+  @Query("UPDATE ai_memories SET isPinned = :pinned WHERE id = :id")
+  suspend fun setMemoryPinned(id: String, pinned: Boolean)
+
+  @Query("UPDATE ai_memories SET lastUsedAtMs = :usedAtMs, accessCount = accessCount + 1 WHERE id = :id")
+  suspend fun touchMemoryUsed(id: String, usedAtMs: Long)
+
+  @Query("DELETE FROM ai_memories WHERE id = :id")
+  suspend fun deleteMemory(id: String)
+
+  @Query("DELETE FROM ai_memories WHERE accountId = :accountId")
+  suspend fun clearMemories(accountId: String)
+
+  @Query("SELECT * FROM queued_messages WHERE conversationId = :conversationId ORDER BY createdAtMs ASC")
+  fun observeQueued(conversationId: String): Flow<List<QueuedMessageEntity>>
+
+  @Query("SELECT * FROM queued_messages WHERE conversationId = :conversationId ORDER BY createdAtMs ASC")
+  suspend fun getQueued(conversationId: String): List<QueuedMessageEntity>
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertQueued(item: QueuedMessageEntity)
+
+  @Query("UPDATE queued_messages SET text = :text WHERE id = :id")
+  suspend fun updateQueuedText(id: String, text: String)
+
+  @Query("UPDATE queued_messages SET createdAtMs = :createdAtMs WHERE id = :id")
+  suspend fun updateQueuedOrder(id: String, createdAtMs: Long)
+
+  @Query("DELETE FROM queued_messages WHERE id = :id")
+  suspend fun deleteQueued(id: String)
+}
+
+@Dao
+interface ReminderDao {
+  @Query("SELECT * FROM reminders WHERE accountId = :accountId AND isCancelled = 0 ORDER BY triggerAtMs ASC")
+  fun observeActiveReminders(accountId: String): Flow<List<ReminderEntity>>
+
+  @Query("SELECT * FROM reminders WHERE accountId = :accountId AND isCancelled = 0 ORDER BY triggerAtMs ASC")
+  suspend fun getActiveReminders(accountId: String): List<ReminderEntity>
+
+  @Query("SELECT * FROM reminders WHERE isCancelled = 0 ORDER BY triggerAtMs ASC")
+  suspend fun getAllActiveReminders(): List<ReminderEntity>
+
+  @Query("SELECT * FROM reminders WHERE id = :id LIMIT 1")
+  suspend fun getReminder(id: String): ReminderEntity?
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertReminder(entity: ReminderEntity)
+
+  @Query("UPDATE reminders SET isCancelled = 1 WHERE id = :id")
+  suspend fun cancelReminder(id: String)
+}

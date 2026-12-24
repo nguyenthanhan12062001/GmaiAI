@@ -1,0 +1,84 @@
+class TodoWriteTool(
+    private val store: TodoStore,
+) : Tool {
+    override val name = "todo_write"
+    override val description =
+        "Maintain a task list for this session. Use it to plan multi-step work: mark tasks " +
+        "in_progress before starting work or delegating it, then completed as each milestone is verified. " +
+        "Update before moving to the next task; do not wait until the final answer. Replaces the whole list. " +
+        "The todos parameter must be a JSON array like " +
+        "[{\"content\": \"Do X\", \"status\": \"pending\"}], with statuses: pending, in_progress, completed."
+    override val parametersSchema = Schema.obj(
+        mapOf(
+            "todos" to Schema.string(
+                "JSON array of {\"content\": string, \"status\": \"pending\"|\"in_progress\"|\"completed\"}.",
+            ),
+        ),
+        required = listOf("todos"),
+    )
+    override val isReadOnly = false
+
+    private val json = Json { ignoreUnknownKeys = true }
+
+    override suspend fun execute(args: JsonObject, ctx: ToolContext): ToolResult {
+        val element = args["todos"] ?: throw ToolFailure("Missing required argument: todos")
+        val raw = when (element) {
+            is kotlinx.serialization.json.JsonArray -> element.toString()
+            else -> element.jsonPrimitive.content
+        }
+        val items = parseTodos(raw)
+            ?: throw ToolFailure("Invalid todos JSON: expected an array of {content, status} objects.")
+        store.setAll(items)
+        val done = items.count { it.status == TodoItem.Status.COMPLETED }
+        return ToolResult(true, "Task list updated (${done}/${items.size} completed).")
+    }
+
+    /**
+     * Tolerant parser: models frequently emit lowercase/alias statuses or
+     * slightly malformed JSON (missing commas). Try strict parse first, then
+     * a regex extraction that pairs up content/status values in order.
+     */
+    private fun parseTodos(raw: String): List<TodoItem>? {
+        // 1) strict JSON array
+        runCatching {
+            val elements = json.parseToJsonElement(raw)
+            if (elements is kotlinx.serialization.json.JsonArray) {
+                return elements.map { el ->
+                    val obj = el.jsonObject
+                    val content = obj["content"]?.jsonPrimitive?.content
+                        ?: throw ToolFailure("Each todo must include content.")
+                    val status = obj["status"]
+                    if (status != null && (status !is JsonPrimitive || !status.isString)) {
+                        throw ToolFailure("Invalid todo status. Use pending, in_progress, or completed.")
+                    }
+                    TodoItem(content, parseStatus(status?.jsonPrimitive?.content))
+                }
+            }
+        }.onFailure { if (it is ToolFailure) throw it }
+
+        // 2) regex fallback for malformed JSON: pair content/status in order
+        val contentRegex = Regex("\"content\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
+        val statusRegex = Regex("\"status\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
+        val contents = contentRegex.findAll(raw).map { m ->
+            m.groupValues[1]
+                .replace("\\\"", "\"").replace("\\n", "\n").replace("\\\\", "\\")
+        }.toList()
+        if (contents.isEmpty()) return null
+        val statuses = statusRegex.findAll(raw).map { parseStatus(it.groupValues[1]) }.toList()
+        if (statuses.size != Regex("\"status\"\\s*:").findAll(raw).count()) {
+            throw ToolFailure("Invalid todo status. Use pending, in_progress, or completed.")
+        }
+        return contents.mapIndexed { idx, content ->
+            TodoItem(content, statuses.getOrElse(idx) { TodoItem.Status.PENDING })
+        }
+    }
+
+    private fun parseStatus(raw: String?): TodoItem.Status =
+        when (raw?.trim()?.lowercase()) {
+            "completed", "complete", "done", "finished" -> TodoItem.Status.COMPLETED
+            "in_progress", "inprogress", "in-progress", "active", "started", "working", "doing" ->
+                TodoItem.Status.IN_PROGRESS
+            null, "pending", "waiting", "todo" -> TodoItem.Status.PENDING
+            else -> throw ToolFailure("Invalid todo status '$raw'. Use pending, in_progress, or completed.")
+        }
+}

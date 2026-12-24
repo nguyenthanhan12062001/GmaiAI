@@ -1,0 +1,94 @@
+name: Release Stable
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_stable:
+        description: "Type 'RELEASE' to confirm publishing Stable as Latest Release"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-stable
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    name: Guard manual confirmation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify confirmation phrase
+        run: |
+          if [[ "${{ inputs.confirm_stable }}" != "RELEASE" ]]; then
+            echo "ERROR: Aborted — confirm_stable must equal 'RELEASE'." >&2
+            exit 1
+          fi
+
+  validate:
+    needs: guard
+    uses: ./.github/workflows/validate.yml
+
+  build:
+    needs: validate
+    uses: ./.github/workflows/build-android.yml
+    with:
+      build_type: release
+      channel: stable
+    secrets:
+      RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+      RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+      RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+      RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+
+  publish:
+    name: Publish Stable Latest Release
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}
+          path: dist
+
+      - name: Verify Stable channel & prevent duplicate tag
+        id: ver
+        run: |
+          ACTIVE="$(python3 -c "import json; print(json.load(open('version.json'))['activeChannel'])")"
+          TAG="$(python3 -c "import json; print(json.load(open('version.json'))['stable']['releaseTag'])")"
+          VNAME="$(python3 -c "import json; print(json.load(open('version.json'))['stable']['versionName'])")"
+          if [[ "${ACTIVE}" != "stable" ]]; then
+            echo "ERROR: version.json activeChannel must be 'stable' (got '${ACTIVE}')." >&2
+            exit 1
+          fi
+          if git rev-parse "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "ERROR: Tag '${TAG}' already exists. Refusing to overwrite a released tag." >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "vname=${VNAME}" >> "${GITHUB_OUTPUT}"
+
+      - name: Generate Stable changelog
+        run: ./gradlew generateChangelog --no-daemon
+
+      - name: Create GitHub Latest Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -a "${{ steps.ver.outputs.tag }}" -m "MailAI Stable ${{ steps.ver.outputs.vname }}"
+          git push origin "${{ steps.ver.outputs.tag }}"
+          gh release create "${{ steps.ver.outputs.tag }}" dist/**/* \
+            --title "MailAI ${{ steps.ver.outputs.vname }}" \
+            --notes-file CHANGELOG_STABLE.md \
+            --latest

@@ -1,0 +1,62 @@
+name: Validate Version & Workflows
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    paths:
+      - "version.json"
+      - "workflow-manifest.json"
+      - ".github/workflows/**"
+      - "scripts/**"
+      - "gradle/ci-signing.init.gradle.kts"
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate app version history & workflow lifecycle
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full Git history
+        # NOTE: Pin to 40-char commit SHA on GitHub for maximum supply-chain hardening.
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Validate workflow manifest, YAML, DAG & permissions
+        run: python3 scripts/validate_workflows.py
+
+      - name: Validate app version.json against Git history & tags
+        run: ./gradlew validateAppVersion --no-daemon
+
+      - name: Generate Stable & Beta changelogs (dry run check)
+        run: ./gradlew generateChangelog --no-daemon
+
+      - name: Write validation provenance record
+        run: |
+          python3 scripts/write_provenance.py \
+            --channel ci \
+            --workflow-file ".github/workflows/validate.yml" \
+            --output "build/provenance-validate.json"
+
+      - name: Upload provenance artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: provenance-validate-${{ github.run_id }}
+          path: build/provenance-validate.json
+          retention-days: 14

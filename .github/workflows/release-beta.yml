@@ -1,0 +1,86 @@
+name: Release Beta
+
+on:
+  workflow_dispatch:
+    inputs:
+      create_tag:
+        description: "Create Git prerelease tag from version.json beta.releaseTag"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-beta
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    uses: ./.github/workflows/validate.yml
+
+  build:
+    needs: validate
+    uses: ./.github/workflows/build-android.yml
+    with:
+      build_type: release
+      channel: beta
+    secrets:
+      RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+      RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+      RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+      RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+
+  publish:
+    name: Publish Beta prerelease (never replaces Stable Latest)
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}
+          path: dist
+
+      - name: Verify Beta channel & prevent duplicate tag
+        id: ver
+        run: |
+          ACTIVE="$(python3 -c "import json; print(json.load(open('version.json'))['activeChannel'])")"
+          TAG="$(python3 -c "import json; print(json.load(open('version.json'))['beta']['releaseTag'])")"
+          VNAME="$(python3 -c "import json; print(json.load(open('version.json'))['beta']['versionName'])")"
+          if [[ "${ACTIVE}" != "beta" ]]; then
+            echo "ERROR: version.json activeChannel must be 'beta' (got '${ACTIVE}')." >&2
+            exit 1
+          fi
+          if git rev-parse "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "ERROR: Tag '${TAG}' already exists. Refusing to overwrite a released tag." >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "vname=${VNAME}" >> "${GITHUB_OUTPUT}"
+
+      - name: Generate Beta changelog
+        run: |
+          ./gradlew generateChangelog --no-daemon
+
+      - name: Create GitHub Prerelease (Latest unchanged)
+        if: ${{ inputs.create_tag }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -a "${{ steps.ver.outputs.tag }}" -m "MailAI Beta ${{ steps.ver.outputs.vname }}"
+          git push origin "${{ steps.ver.outputs.tag }}"
+          gh release create "${{ steps.ver.outputs.tag }}" dist/**/* \
+            --title "MailAI Beta ${{ steps.ver.outputs.vname }}" \
+            --notes-file CHANGELOG_BETA.md \
+            --prerelease \
+            --latest=false

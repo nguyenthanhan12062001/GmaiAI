@@ -1,0 +1,633 @@
+package com.nexo.mailai.feature.settings.impl
+
+import android.content.Context
+import android.net.Uri
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
+import com.nexo.mailai.core.common.AppDispatchers
+import com.nexo.mailai.core.common.GUEST_ACCOUNT_ID
+import com.nexo.mailai.core.common.safeId
+import com.nexo.mailai.core.database.UserPreferencesDataSource
+import com.nexo.mailai.core.designsystem.AccountAvatar
+import com.nexo.mailai.core.designsystem.MailAiPalette
+import com.nexo.mailai.core.model.AiMemoryItem
+import com.nexo.mailai.core.model.AiModelInfo
+import com.nexo.mailai.core.model.AiProviderId
+import com.nexo.mailai.core.model.AppPreferences
+import com.nexo.mailai.core.model.MailAccount
+import com.nexo.mailai.core.model.SearchDepth
+import com.nexo.mailai.core.model.SearchKeyCheckResult
+import com.nexo.mailai.core.model.SearchKeyEntry
+import com.nexo.mailai.core.model.SearchKeyPool
+import com.nexo.mailai.core.model.SwipeAction
+import com.nexo.mailai.core.model.ThemeMode
+import com.nexo.mailai.core.model.WebSearchProviderInfo
+import com.nexo.mailai.feature.assistant.api.AiTextHelper
+import com.nexo.mailai.feature.assistant.api.AssistantRepository
+import com.nexo.mailai.feature.assistant.api.WebSearchSettingsRepository
+import com.nexo.mailai.feature.auth.api.AuthRepository
+import com.nexo.mailai.feature.inbox.api.MailRepository
+import com.nexo.mailai.feature.settings.api.AppBuildMeta
+import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import javax.inject.Inject
+
+data class SettingsUiState(
+  val prefs: AppPreferences = AppPreferences(),
+  val accounts: List<MailAccount> = emptyList(),
+  val activeAccount: MailAccount? = null,
+  val memories: List<AiMemoryItem> = emptyList(),
+  val kiloModels: List<AiModelInfo> = emptyList(),
+  val searchProviders: List<WebSearchProviderInfo> = emptyList(),
+  val searchKeyPools: Map<String, SearchKeyPool> = emptyMap(),
+  val searchKeyCheck: Pair<String, SearchKeyCheckResult>? = null,
+  val isTestingSearchKey: Boolean = false,
+  val notice: String? = null,
+)
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@HiltViewModel
+class SettingsViewModel @Inject constructor(
+  @ApplicationContext private val appContext: Context,
+  private val dispatchers: AppDispatchers,
+  private val prefsSource: UserPreferencesDataSource,
+  private val authRepo: AuthRepository,
+  private val mailRepo: MailRepository,
+  private val assistantRepo: AssistantRepository,
+  private val webSearchRepo: WebSearchSettingsRepository,
+  private val aiTextHelper: AiTextHelper,
+) : ViewModel() {
+
+  private val _uiState = MutableStateFlow(SettingsUiState())
+  val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
+
+  init {
+    viewModelScope.launch {
+      combine(prefsSource.preferences, authRepo.accounts, authRepo.activeAccount) { p, accs, active ->
+        Triple(p, accs, active)
+      }.collect { (p, accs, active) ->
+        _uiState.update { it.copy(prefs = p, accounts = accs, activeAccount = active) }
+      }
+    }
+    viewModelScope.launch {
+      authRepo.activeAccount.flatMapLatest { active ->
+        assistantRepo.observeMemories(active?.accountId ?: GUEST_ACCOUNT_ID)
+      }.collect { list ->
+        _uiState.update { it.copy(memories = list) }
+      }
+    }
+    viewModelScope.launch {
+      combine(webSearchRepo.observeProviders(), webSearchRepo.observeKeyPools()) { providers, pools ->
+        providers to pools
+      }.collect { (providers, pools) ->
+        _uiState.update { it.copy(searchProviders = providers, searchKeyPools = pools) }
+      }
+    }
+  }
+
+  fun setTheme(mode: ThemeMode) = viewModelScope.launch { prefsSource.updateTheme(mode) }
+  fun setProvider(provider: AiProviderId, kiloConsent: Boolean? = null) = viewModelScope.launch {
+    prefsSource.setAiProvider(provider, kiloConsent)
+    if (provider == AiProviderId.KILO_FREE) loadKiloModels()
+  }
+  fun setKiloModel(modelId: String) = viewModelScope.launch { prefsSource.setKiloModel(modelId) }
+  fun setMemoryEnabled(enabled: Boolean) = viewModelScope.launch { prefsSource.setMemoryEnabled(enabled) }
+  fun setShowTodoPill(enabled: Boolean) = viewModelScope.launch { prefsSource.setShowTodoPill(enabled) }
+  fun setSwipeActions(left: SwipeAction, right: SwipeAction) = viewModelScope.launch { prefsSource.setSwipeActions(left, right) }
+
+  fun setSearchDepth(depth: SearchDepth) = viewModelScope.launch {
+    webSearchRepo.setSearchDepth(depth)
+  }
+
+  fun setSearchProviderEnabled(providerId: String, enabled: Boolean) = viewModelScope.launch {
+    webSearchRepo.setProviderEnabled(providerId, enabled)
+  }
+
+  fun addOrUpdateSearchKey(providerId: String, label: String, rawKey: String, testFirst: Boolean) = viewModelScope.launch {
+    val cleanKey = rawKey.trim()
+    if (cleanKey.isEmpty()) return@launch
+    if (testFirst) {
+      _uiState.update { it.copy(isTestingSearchKey = true, searchKeyCheck = null) }
+      val result = webSearchRepo.testKey(providerId, cleanKey)
+      _uiState.update { it.copy(isTestingSearchKey = false, searchKeyCheck = providerId to result) }
+      if (!result.ok) return@launch
+    }
+    val existingPool = _uiState.value.searchKeyPools[providerId] ?: SearchKeyPool()
+    val updatedEntries = if (existingPool.entries.any { it.key == cleanKey }) {
+      existingPool.entries.map { entry ->
+        if (entry.key == cleanKey) entry.copy(label = label.trim().ifBlank { entry.label }, enabled = true)
+        else entry
+      }
+    } else {
+      val entryLabel = label.trim().ifBlank { "Key #${existingPool.entries.size + 1}" }
+      existingPool.entries + SearchKeyEntry(
+        id = safeId("sk_${System.nanoTime()}"),
+        label = entryLabel,
+        key = cleanKey,
+        enabled = true,
+      )
+    }
+    webSearchRepo.putKeyPool(providerId, existingPool.copy(entries = updatedEntries))
+    _uiState.update { it.copy(notice = "Đã lưu API key cho $providerId.") }
+  }
+
+  fun testSearchKey(providerId: String, rawKey: String) = viewModelScope.launch {
+    val cleanKey = rawKey.trim()
+    if (cleanKey.isEmpty()) return@launch
+    _uiState.update { it.copy(isTestingSearchKey = true, searchKeyCheck = null) }
+    val result = webSearchRepo.testKey(providerId, cleanKey)
+    _uiState.update { it.copy(isTestingSearchKey = false, searchKeyCheck = providerId to result) }
+  }
+
+  fun clearSearchKeyCheck() {
+    _uiState.update { it.copy(searchKeyCheck = null) }
+  }
+
+  fun showNotice(message: String) {
+    _uiState.update { it.copy(notice = message) }
+  }
+
+  fun toggleSearchKeyEntry(providerId: String, keyId: String, enabled: Boolean) = viewModelScope.launch {
+    val pool = _uiState.value.searchKeyPools[providerId] ?: return@launch
+    val updated = pool.copy(entries = pool.entries.map { if (it.id == keyId) it.copy(enabled = enabled) else it })
+    webSearchRepo.putKeyPool(providerId, updated)
+  }
+
+  fun deleteSearchKeyEntry(providerId: String, keyId: String) = viewModelScope.launch {
+    val pool = _uiState.value.searchKeyPools[providerId] ?: return@launch
+    val remaining = pool.entries.filterNot { it.id == keyId }
+    if (remaining.isEmpty()) webSearchRepo.removeKeys(providerId)
+    else webSearchRepo.putKeyPool(providerId, pool.copy(entries = remaining))
+  }
+
+  private fun effectiveAccountId(): String =
+    _uiState.value.activeAccount?.accountId ?: GUEST_ACCOUNT_ID
+
+  fun upsertMemory(item: AiMemoryItem) = viewModelScope.launch {
+    val accountId = effectiveAccountId()
+    val now = System.currentTimeMillis()
+    val prepared = if (item.id.isBlank()) {
+      item.copy(
+        id = safeId("mem_${System.nanoTime()}"),
+        accountId = accountId,
+        updatedAtMs = now,
+        lastUsedAtMs = now,
+      )
+    } else {
+      item.copy(accountId = accountId, updatedAtMs = now)
+    }
+    assistantRepo.upsertMemory(prepared)
+      .onSuccess { _uiState.update { it.copy(notice = "Đã lưu ghi nhớ cá nhân.") } }
+      .onFailure { err -> _uiState.update { it.copy(notice = "Lưu thất bại: ${err.message}") } }
+  }
+
+  fun setMemoryItemEnabled(id: String, enabled: Boolean) = viewModelScope.launch {
+    assistantRepo.setMemoryEnabled(id, enabled)
+  }
+
+  fun setMemoryItemPinned(id: String, pinned: Boolean) = viewModelScope.launch {
+    assistantRepo.setMemoryPinned(id, pinned)
+  }
+
+  fun deleteMemory(id: String) = viewModelScope.launch { assistantRepo.deleteMemory(id) }
+
+  fun consolidateMemories() = viewModelScope.launch {
+    val accountId = effectiveAccountId()
+    assistantRepo.consolidateMemories(accountId)
+      .onSuccess { summary ->
+        val msg = if (summary.digestCount == 0) {
+          "Chưa đủ ghi nhớ cùng nhóm để gom (cần từ 3 mục cùng thư mục)."
+        } else {
+          "Đã gom ${summary.mergedCount} ghi nhớ thành ${summary.digestCount} bản tóm tắt."
+        }
+        _uiState.update { it.copy(notice = msg) }
+      }
+      .onFailure { err -> _uiState.update { it.copy(notice = "Gom nhóm thất bại: ${err.message}") } }
+  }
+
+  fun exportMemoriesToUri(uri: Uri) = viewModelScope.launch {
+    val accountId = effectiveAccountId()
+    assistantRepo.exportMemoriesJson(accountId).onSuccess { jsonStr ->
+      runCatching {
+        withContext(dispatchers.io) {
+          appContext.contentResolver.openOutputStream(uri)?.use { out ->
+            out.write(jsonStr.toByteArray(Charsets.UTF_8))
+          } ?: error("Không mở được tệp để ghi")
+        }
+      }.onSuccess {
+        _uiState.update { it.copy(notice = "Đã sao lưu trí nhớ cá nhân ra tệp JSON.") }
+      }.onFailure { err ->
+        _uiState.update { it.copy(notice = "Ghi tệp thất bại: ${err.message}") }
+      }
+    }.onFailure { err ->
+      _uiState.update { it.copy(notice = "Xuất JSON thất bại: ${err.message}") }
+    }
+  }
+
+  fun importMemoriesFromUri(uri: Uri) = viewModelScope.launch {
+    val accountId = effectiveAccountId()
+    val rawJson = runCatching {
+      withContext(dispatchers.io) {
+        appContext.contentResolver.openInputStream(uri)?.use { input ->
+          input.bufferedReader(Charsets.UTF_8).readText()
+        } ?: error("Không đọc được tệp đã chọn")
+      }
+    }.getOrElse { err ->
+      _uiState.update { it.copy(notice = "Đọc tệp thất bại: ${err.message}") }
+      return@launch
+    }
+    assistantRepo.importMemoriesJson(accountId, rawJson)
+      .onSuccess { res ->
+        _uiState.update {
+          it.copy(notice = "Đã khôi phục ${res.added} ghi nhớ (bỏ qua ${res.skippedDuplicates} trùng lặp).")
+        }
+      }
+      .onFailure { err ->
+        _uiState.update { it.copy(notice = "Khôi phục thất bại: ${err.message}") }
+      }
+  }
+
+  fun clearMemories() = viewModelScope.launch {
+    assistantRepo.clearMemories(effectiveAccountId())
+    _uiState.update { it.copy(notice = "Đã xóa toàn bộ trí nhớ cá nhân hiện tại.") }
+  }
+
+  fun clearCache(accountId: String) = viewModelScope.launch {
+    mailRepo.clearAccountCache(accountId)
+    _uiState.update { it.copy(notice = "Đã xóa cache email cục bộ.") }
+  }
+
+  fun removeAccount(accountId: String) = viewModelScope.launch {
+    mailRepo.clearAccountCache(accountId)
+    authRepo.removeAccount(accountId)
+  }
+
+  fun loadKiloModels() = viewModelScope.launch {
+    aiTextHelper.fetchKiloFreeModels().onSuccess { models ->
+      _uiState.update { it.copy(kiloModels = models) }
+    }
+  }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsScreen(
+  onBack: () -> Unit,
+  onAddAccount: () -> Unit,
+  onOpenAbout: () -> Unit,
+  viewModel: SettingsViewModel = hiltViewModel(),
+) {
+  val state by viewModel.uiState.collectAsStateWithLifecycle()
+  var showKiloPrivacyDialog by remember { mutableStateOf(false) }
+  LaunchedEffect(state.prefs.aiProvider) {
+    if (state.prefs.aiProvider == AiProviderId.KILO_FREE) viewModel.loadKiloModels()
+  }
+
+  Scaffold(
+    containerColor = MaterialTheme.colorScheme.background,
+    topBar = {
+      TopAppBar(
+        colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+        navigationIcon = {
+          IconButton(onClick = onBack, modifier = Modifier.testTag("settings_back_button")) {
+            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Quay lại")
+          }
+        },
+        title = { Text("Cài đặt") },
+      )
+    },
+  ) { innerPadding ->
+    Column(
+      modifier = Modifier
+        .fillMaxSize()
+        .padding(innerPadding)
+        .verticalScroll(rememberScrollState())
+        .padding(16.dp),
+      verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+      // Accounts section
+      SettingsSectionCard("Tài khoản Gmail (${state.accounts.size})") {
+        if (state.accounts.isEmpty()) {
+          Text(
+            text = "Chưa đăng nhập Gmail. Trợ lý AI và Tìm kiếm Web đang chạy cục bộ và sẽ tự chuyển sang tài khoản Google khi bạn đăng nhập.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        } else {
+          state.accounts.forEach { acc ->
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+            ) {
+              AccountAvatar(account = acc, size = 36.dp)
+              Spacer(Modifier.width(12.dp))
+              Column(modifier = Modifier.weight(1f)) {
+                Text(acc.displayName, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold))
+                Text(acc.email, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+              }
+              TextButton(onClick = { viewModel.clearCache(acc.accountId) }) { Text("Xóa cache") }
+              IconButton(onClick = { viewModel.removeAccount(acc.accountId) }) {
+                Icon(Icons.Filled.DeleteOutline, contentDescription = "Đăng xuất", tint = MaterialTheme.colorScheme.error)
+              }
+            }
+          }
+        }
+        TextButton(onClick = onAddAccount, modifier = Modifier.testTag("settings_add_account")) {
+          Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+          Spacer(Modifier.width(6.dp))
+          Text(if (state.accounts.isEmpty()) "Đăng nhập tài khoản Google" else "Thêm tài khoản Google")
+        }
+      }
+
+      // Theme section
+      SettingsSectionCard("Giao diện") {
+        ThemeMode.entries.forEach { mode ->
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth().clickable { viewModel.setTheme(mode) }.padding(vertical = 4.dp),
+          ) {
+            RadioButton(selected = state.prefs.themeMode == mode, onClick = { viewModel.setTheme(mode) })
+            Text(mode.labelVi, style = MaterialTheme.typography.bodyMedium)
+          }
+        }
+      }
+
+      // AI Provider section (Hướng 2)
+      SettingsSectionCard("Trợ lý AI (Hướng 2)") {
+        AiProviderId.entries.forEach { provider ->
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+              .fillMaxWidth()
+              .clickable {
+                if (provider == AiProviderId.KILO_FREE && !state.prefs.kiloEnabledWithConsent) {
+                  showKiloPrivacyDialog = true
+                } else {
+                  viewModel.setProvider(provider)
+                }
+              }
+              .padding(vertical = 6.dp),
+          ) {
+            RadioButton(
+              selected = state.prefs.aiProvider == provider,
+              onClick = {
+                if (provider == AiProviderId.KILO_FREE && !state.prefs.kiloEnabledWithConsent) {
+                  showKiloPrivacyDialog = true
+                } else {
+                  viewModel.setProvider(provider)
+                }
+              },
+            )
+            Column(modifier = Modifier.weight(1f)) {
+              Text(provider.displayName, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium))
+              Text(
+                if (provider == AiProviderId.GEMINI) "Mặc định · Bảo mật qua App Check · Không cần API key"
+                else "Dự phòng miễn phí · Cảnh báo quyền riêng tư trước khi bật",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
+        }
+        if (state.prefs.aiProvider == AiProviderId.KILO_FREE && state.kiloModels.isNotEmpty()) {
+          HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), color = MaterialTheme.colorScheme.outlineVariant)
+          Text("Model Kilo Free hỗ trợ Tool Calling:", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+          state.kiloModels.take(6).forEach { model ->
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              modifier = Modifier.fillMaxWidth().clickable { viewModel.setKiloModel(model.id) }.padding(vertical = 4.dp),
+            ) {
+              RadioButton(selected = state.prefs.kiloModelId == model.id, onClick = { viewModel.setKiloModel(model.id) })
+              Text(model.displayName, style = MaterialTheme.typography.bodySmall)
+            }
+          }
+        }
+      }
+
+      // Web Search section
+      WebSearchSettingsCard(
+        searchDepth = state.prefs.searchDepth,
+        disabledProviders = state.prefs.disabledSearchProviders,
+        providers = state.searchProviders,
+        keyPools = state.searchKeyPools,
+        keyCheck = state.searchKeyCheck,
+        isTestingKey = state.isTestingSearchKey,
+        onSelectDepth = viewModel::setSearchDepth,
+        onToggleProvider = viewModel::setSearchProviderEnabled,
+        onSaveKey = viewModel::addOrUpdateSearchKey,
+        onTestKey = viewModel::testSearchKey,
+        onClearCheck = viewModel::clearSearchKeyCheck,
+        onToggleKeyEntry = viewModel::toggleSearchKeyEntry,
+        onDeleteKeyEntry = viewModel::deleteSearchKeyEntry,
+        onNotify = { msg -> /* Inline feedback handled inside card or notice */ },
+      )
+
+      // Personal Memory & Todo Pill section
+      MemorySettingsCard(
+        memories = state.memories,
+        memoryEnabled = state.prefs.memoryEnabled,
+        showTodoPill = state.prefs.showTodoPill,
+        activeAccountEmail = state.activeAccount?.email ?: "guest",
+        hasActiveAccount = true,
+        onToggleMemoryEnabled = viewModel::setMemoryEnabled,
+        onToggleShowTodoPill = viewModel::setShowTodoPill,
+        onUpsertMemory = viewModel::upsertMemory,
+        onToggleItemEnabled = viewModel::setMemoryItemEnabled,
+        onToggleItemPinned = viewModel::setMemoryItemPinned,
+        onDeleteMemory = viewModel::deleteMemory,
+        onConsolidate = viewModel::consolidateMemories,
+        onClearAll = viewModel::clearMemories,
+        onExportToUri = viewModel::exportMemoriesToUri,
+        onImportFromUri = viewModel::importMemoriesFromUri,
+      )
+
+      // Swipe actions section
+      SettingsSectionCard("Thao tác vuốt thư") {
+        Text("Vuốt trái: ${state.prefs.swipeLeftAction.labelVi}", style = MaterialTheme.typography.labelMedium)
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+          listOf(SwipeAction.ARCHIVE, SwipeAction.TRASH, SwipeAction.TOGGLE_READ).forEach { act ->
+            TextButton(onClick = { viewModel.setSwipeActions(act, state.prefs.swipeRightAction) }) {
+              Text(act.labelVi, color = if (state.prefs.swipeLeftAction == act) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+          }
+        }
+        Text("Vuốt phải: ${state.prefs.swipeRightAction.labelVi}", style = MaterialTheme.typography.labelMedium)
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+          listOf(SwipeAction.TOGGLE_READ, SwipeAction.STAR, SwipeAction.ARCHIVE).forEach { act ->
+            TextButton(onClick = { viewModel.setSwipeActions(state.prefs.swipeLeftAction, act) }) {
+              Text(act.labelVi, color = if (state.prefs.swipeRightAction == act) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+          }
+        }
+      }
+
+      // About shortcut
+      Surface(
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenAbout),
+      ) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(16.dp)) {
+          Icon(Icons.Filled.Info, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+          Spacer(Modifier.width(12.dp))
+          Text("About — Nguyen Thanh An & MailAI", style = MaterialTheme.typography.titleSmall)
+        }
+      }
+      state.notice?.let {
+        Text(it, style = MaterialTheme.typography.bodySmall, color = MailAiPalette.MintBadge)
+      }
+    }
+  }
+
+  if (showKiloPrivacyDialog) {
+    AlertDialog(
+      onDismissRequest = { showKiloPrivacyDialog = false },
+      icon = { Icon(Icons.Filled.WarningAmber, contentDescription = null, tint = MailAiPalette.WarningAmber) },
+      title = { Text("Cảnh báo quyền riêng tư") },
+      text = {
+        Text("Khi chuyển sang Kilo Free Gateway, nội dung câu hỏi và trích đoạn email bạn gửi cho AI sẽ đi qua gateway miễn phí bên thứ ba (api.kilo.ai). Khuyên dùng Gemini (Firebase AI Logic) cho email nhạy cảm.")
+      },
+      confirmButton = {
+        TextButton(onClick = {
+          showKiloPrivacyDialog = false
+          viewModel.setProvider(AiProviderId.KILO_FREE, kiloConsent = true)
+        }) { Text("Tôi hiểu và bật Kilo Free") }
+      },
+      dismissButton = {
+        TextButton(onClick = { showKiloPrivacyDialog = false }) { Text("Giữ Gemini") }
+      },
+    )
+  }
+}
+
+@Composable
+private fun SettingsSectionCard(title: String, content: @Composable () -> Unit) {
+  Surface(
+    color = MaterialTheme.colorScheme.surfaceContainer,
+    shape = RoundedCornerShape(18.dp),
+    modifier = Modifier.fillMaxWidth(),
+  ) {
+    Column(modifier = Modifier.padding(16.dp)) {
+      Text(title, style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold), color = MaterialTheme.colorScheme.primary)
+      Spacer(Modifier.height(8.dp))
+      content()
+    }
+  }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AboutScreen(
+  meta: AppBuildMeta,
+  onBack: () -> Unit,
+) {
+  Scaffold(
+    containerColor = MaterialTheme.colorScheme.background,
+    topBar = {
+      TopAppBar(
+        colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+        navigationIcon = {
+          IconButton(onClick = onBack, modifier = Modifier.testTag("about_back_button")) {
+            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Quay lại")
+          }
+        },
+        title = { Text("About") },
+      )
+    },
+  ) { innerPadding ->
+    Column(
+      modifier = Modifier
+        .fillMaxSize()
+        .padding(innerPadding)
+        .padding(20.dp),
+      verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+      Surface(color = MaterialTheme.colorScheme.surfaceContainer, shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = MailAiPalette.MintBadge)
+            Spacer(Modifier.width(8.dp))
+            Text(meta.appName, style = MaterialTheme.typography.headlineSmall)
+          }
+          Text("Phiên bản: ${meta.versionName} (code ${meta.versionCode}) · kênh ${meta.channel.uppercase()}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+          Text("Package: ${meta.packageName}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+      }
+      Surface(color = MaterialTheme.colorScheme.surfaceContainer, shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+          Text("Tác giả", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+          Text("Nguyen Thanh An", style = MaterialTheme.typography.titleMedium)
+          Text("thanhann224@gmail.com", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+      }
+      Surface(color = MaterialTheme.colorScheme.surfaceContainer, shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+          Text("Công nghệ & Kiến trúc", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+          Text("• Kotlin + Jetpack Compose + Material 3 (Đa module API/Impl, Hilt, MVI)", style = MaterialTheme.typography.bodySmall)
+          Text("• Gmail REST API v1 (OAuth2 gmail.modify, đa tài khoản, Outbox offline)", style = MaterialTheme.typography.bodySmall)
+          Text("• Room + DataStore cục bộ · WebView sandboxed · Photo/Document Picker", style = MaterialTheme.typography.bodySmall)
+          Text("• Trợ lý AI: Gemini (Firebase AI Logic + App Check) & Kilo Free Gateway", style = MaterialTheme.typography.bodySmall)
+        }
+      }
+    }
+  }
+}
