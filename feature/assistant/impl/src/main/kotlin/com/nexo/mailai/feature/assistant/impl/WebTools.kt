@@ -3,6 +3,7 @@ package com.nexo.mailai.feature.assistant.impl
 import com.nexo.mailai.core.common.AppDispatchers
 import com.nexo.mailai.core.common.SecretRedactor
 import com.nexo.mailai.core.common.runCatchingCancellable
+import com.nexo.mailai.core.database.UsageStatDao
 import com.nexo.mailai.core.database.UserPreferencesDataSource
 import com.nexo.mailai.core.database.WebSearchKeyStore
 import com.nexo.mailai.core.model.SearchDepth
@@ -35,6 +36,7 @@ class WebTools @Inject constructor(
   private val prefsSource: UserPreferencesDataSource,
   private val keyStore: WebSearchKeyStore,
   private val offscreenReader: OffscreenPageReader,
+  private val usageStatDao: UsageStatDao,
   private val dispatchers: AppDispatchers,
 ) : WebSearchSettingsRepository {
 
@@ -76,23 +78,20 @@ class WebTools @Inject constructor(
   suspend fun configurationPromptNote(): String {
     val prefs = prefsSource.preferences.first()
     if (prefs.searchDepth == SearchDepth.OFF) {
-      return "Tìm kiếm web (web_search) đang TẮT theo tùy chọn người dùng; chỉ dùng web_fetch/browser_read khi người dùng cung cấp URL cụ thể."
+      return "web_search is OFF; use web_fetch/browser_read only for explicit URLs."
     }
     val setup = currentSetup()
     val ready = setup.apis.mapNotNull { searchBackendFor(it)?.label }
     return when {
       ready.isNotEmpty() -> buildString {
-        append("Nguồn tìm kiếm web đã sẵn sàng: ").append(ready.joinToString(", "))
-        if (setup.keyless) append(", cùng với công cụ công khai không cần key (DuckDuckGo, Bing, Brave, Google)")
-        append(". Để provider=\"auto\" mặc định hoặc chọn id phù hợp. ")
-        if (setup.config("tavily") != null) append("web_fetch có thể dùng Tavily Extract tự động khi cần. ")
-        append("Mức nghiên cứu hiện tại: ${prefs.searchDepth.labelVi}. Không tự bịa kết quả khi lỗi.")
+        append("Search: ").append(ready.joinToString(", "))
+        if (setup.keyless) append(" + keyless(DDG/Bing/Brave/Google)")
+        append(". Default provider=\"auto\", depth=${prefs.searchDepth.name}.")
       }
       setup.keyless ->
-        "Tìm kiếm web đang dùng các công cụ công khai không cần API key (DuckDuckGo, Bing, Brave, Google). " +
-          "Dùng web_fetch để đọc chi tiết trang, và browser_read nếu trang yêu cầu JavaScript hoặc chặn bot."
+        "Search: keyless public engines (DDG/Bing/Brave/Google), depth=${prefs.searchDepth.name}."
       else ->
-        "Mọi nguồn web_search đều đang tắt trong Cài đặt. Chỉ dùng web_fetch hoặc browser_read nếu có sẵn URL."
+        "All web_search sources disabled; use web_fetch/browser_read only for explicit URLs."
     }
   }
 
@@ -177,6 +176,10 @@ class WebTools @Inject constructor(
     var outcome: SearchOutcome? = WebResultCache.getSearch(cacheKey)
     var prefixNote = ""
     val fromCache = outcome != null
+    runCatching {
+      usageStatDao.increment("web_search_calls")
+      if (fromCache) usageStatDao.increment("web_search_cache_hits")
+    }
 
     if (outcome == null) {
       val failures = ArrayList<String>()

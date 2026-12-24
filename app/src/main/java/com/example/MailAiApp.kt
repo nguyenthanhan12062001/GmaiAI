@@ -1,5 +1,6 @@
 package com.example
 
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -11,9 +12,12 @@ import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
+import android.content.Context
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberDrawerState
@@ -25,6 +29,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
@@ -69,20 +76,32 @@ import com.nexo.mailai.feature.settings.impl.SettingsScreen
 import com.nexo.mailai.feature.thread.api.ThreadDetailRoute
 import com.nexo.mailai.feature.thread.impl.ThreadDetailScreen
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 @HiltViewModel
 class AppRootViewModel @Inject constructor(
+  @ApplicationContext private val appContext: Context,
   val authRepo: AuthRepository,
   prefsSource: UserPreferencesDataSource,
   reminderScheduler: ReminderScheduler,
 ) : ViewModel() {
   init {
     viewModelScope.launch { reminderScheduler.rescheduleAllActive() }
+    viewModelScope.launch {
+      prefsSource.preferences
+        .map { Triple(it.syncEnabled, it.syncIntervalMinutes, it.syncWifiOnly) }
+        .distinctUntilChanged()
+        .collect { (enabled, interval, wifiOnly) ->
+          MailSyncScheduler.apply(appContext, enabled, interval, wifiOnly)
+        }
+    }
   }
 
   val isAuthReady: StateFlow<Boolean> = authRepo.isReady
@@ -107,6 +126,8 @@ class AppRootViewModel @Inject constructor(
 fun MailAiApp(
   pendingConversationId: String? = null,
   onConsumePendingConversation: () -> Unit = {},
+  pendingOpenTab: String? = null,
+  onConsumePendingOpenTab: () -> Unit = {},
   rootVm: AppRootViewModel = hiltViewModel(),
 ) {
   val prefs by rootVm.prefs.collectAsStateWithLifecycle()
@@ -129,8 +150,24 @@ fun MailAiApp(
     var addingAccountMode by remember { mutableStateOf(false) }
     var reLoginEmail by remember { mutableStateOf<String?>(null) }
     var pendingAskThread by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var pendingContactBrief by remember { mutableStateOf<Pair<String, String>?>(null) }
 
-    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+
+    Surface(
+      modifier = Modifier
+        .fillMaxSize()
+        .pointerInput(Unit) {
+          detectTapGestures(
+            onTap = {
+              focusManager.clearFocus(force = true)
+              keyboardController?.hide()
+            },
+          )
+        },
+      color = MaterialTheme.colorScheme.background,
+    ) {
       if (!isAuthReady) {
         Box(modifier = Modifier.fillMaxSize())
         return@Surface
@@ -197,8 +234,12 @@ fun MailAiApp(
             onOpenAbout = { navController.navigate(AboutRoute) },
             pendingAskThread = pendingAskThread,
             onConsumePendingAskThread = { pendingAskThread = null },
+            pendingContactBrief = pendingContactBrief,
+            onConsumePendingContactBrief = { pendingContactBrief = null },
             pendingConversationId = pendingConversationId,
             onConsumePendingConversation = onConsumePendingConversation,
+            pendingOpenTab = pendingOpenTab,
+            onConsumePendingOpenTab = onConsumePendingOpenTab,
           )
         }
 
@@ -222,6 +263,10 @@ fun MailAiApp(
             },
             onAskAi = { tid, subj ->
               pendingAskThread = tid to subj
+              navController.popBackStack()
+            },
+            onContactBrief = { email, name ->
+              pendingContactBrief = email to name
               navController.popBackStack()
             },
           )
@@ -278,8 +323,12 @@ private fun MainWorkspaceShell(
   onOpenAbout: () -> Unit,
   pendingAskThread: Pair<String, String>? = null,
   onConsumePendingAskThread: () -> Unit = {},
+  pendingContactBrief: Pair<String, String>? = null,
+  onConsumePendingContactBrief: () -> Unit = {},
   pendingConversationId: String? = null,
   onConsumePendingConversation: () -> Unit = {},
+  pendingOpenTab: String? = null,
+  onConsumePendingOpenTab: () -> Unit = {},
   inboxVm: InboxViewModel = hiltViewModel(),
   assistantVm: AssistantViewModel = hiltViewModel(),
 ) {
@@ -288,13 +337,22 @@ private fun MainWorkspaceShell(
 
   var selectedTab by remember {
     mutableStateOf(
-      if (activeAccount == null || !pendingConversationId.isNullOrBlank()) MainTab.CHAT else MainTab.INBOX,
+      if (activeAccount == null || !pendingConversationId.isNullOrBlank() || pendingOpenTab == MailAiWidgetProvider.TAB_CHAT) {
+        MainTab.CHAT
+      } else {
+        MainTab.INBOX
+      },
     )
   }
   var selectedPaneThread by remember { mutableStateOf<Pair<String, String>?>(null) }
   var showAccountDialog by remember { mutableStateOf(false) }
 
+  val rootFocusManager = LocalFocusManager.current
+  val rootKeyboardController = LocalSoftwareKeyboardController.current
+
   val onSelectTab: (MainTab) -> Unit = { tab ->
+    rootFocusManager.clearFocus(force = true)
+    rootKeyboardController?.hide()
     selectedTab = tab
     if (tab == MainTab.INBOX) {
       if (inboxState.selectedFolder != MailFolder.ALL_INBOXES || inboxState.searchQuery.isNotBlank()) {
@@ -312,11 +370,28 @@ private fun MainWorkspaceShell(
     }
   }
 
+  LaunchedEffect(pendingContactBrief) {
+    pendingContactBrief?.let { (email, name) ->
+      selectedTab = MainTab.CHAT
+      assistantVm.onEvent(
+        AssistantUiEvent.SendPromptDirectly("Hãy tóm tắt hồ sơ liên hệ và các trao đổi gần đây với $name <$email>."),
+      )
+      onConsumePendingContactBrief()
+    }
+  }
+
   LaunchedEffect(pendingConversationId) {
     pendingConversationId?.takeIf { it.isNotBlank() }?.let { cid ->
       assistantVm.onEvent(AssistantUiEvent.SelectConversation(cid))
       selectedTab = MainTab.CHAT
       onConsumePendingConversation()
+    }
+  }
+
+  LaunchedEffect(pendingOpenTab) {
+    if (pendingOpenTab == MailAiWidgetProvider.TAB_CHAT) {
+      selectedTab = MainTab.CHAT
+      onConsumePendingOpenTab()
     }
   }
 
@@ -328,6 +403,16 @@ private fun MainWorkspaceShell(
     inboxVm.effects.collect { eff ->
       when (eff) {
         is InboxEffect.ShowMessage -> snackbarHostState.showSnackbar(eff.text)
+        is InboxEffect.ShowUndo -> {
+          val res = snackbarHostState.showSnackbar(
+            message = eff.text,
+            actionLabel = "Hoàn tác",
+            duration = SnackbarDuration.Long,
+          )
+          if (res == SnackbarResult.ActionPerformed) {
+            inboxVm.onEvent(InboxUiEvent.UndoAction(eff.undoToken))
+          }
+        }
         is InboxEffect.RequireReLogin -> onReLogin(eff.email)
       }
     }
@@ -364,7 +449,16 @@ private fun MainWorkspaceShell(
             conversations = chatState.conversations,
             activeConversationId = chatState.activeConversation?.id,
             searchQuery = chatState.drawerSearchQuery,
+            contentMatchIds = chatState.drawerContentMatchIds,
+            filterChip = chatState.drawerFilterChip,
+            selectedFolder = chatState.drawerSelectedFolder,
+            folders = chatState.folders,
+            reminderConversationIds = chatState.reminderConversationIds,
             onSearchChange = { assistantVm.onEvent(AssistantUiEvent.UpdateDrawerSearch(it)) },
+            onFilterChipChange = { assistantVm.onEvent(AssistantUiEvent.SetDrawerFilterChip(it)) },
+            onSelectFolder = { assistantVm.onEvent(AssistantUiEvent.SetDrawerFolder(it)) },
+            onMoveToFolder = { id, folder -> assistantVm.onEvent(AssistantUiEvent.MoveConversationToFolder(id, folder)) },
+            onCreateFolder = { assistantVm.onEvent(AssistantUiEvent.CreateFolder(it)) },
             onNewChat = {
               assistantVm.onEvent(AssistantUiEvent.NewConversation)
               scope.launch { drawerState.close() }
@@ -449,6 +543,12 @@ private fun MainWorkspaceShell(
                     assistantVm.onEvent(AssistantUiEvent.OpenForThread(threadId, subject))
                     selectedTab = MainTab.CHAT
                   },
+                  onContactBrief = { email, name ->
+                    selectedTab = MainTab.CHAT
+                    assistantVm.onEvent(
+                      AssistantUiEvent.SendPromptDirectly("Hãy tóm tắt hồ sơ liên hệ và các trao đổi gần đây với $name <$email>."),
+                    )
+                  },
                 )
               }
             }
@@ -466,6 +566,7 @@ private fun MainWorkspaceShell(
                 onOpenCompose(accId, to, subj, body, null, null)
               },
               onRequestReLogin = { onReLogin(activeAccount?.email) },
+              onAiRewriteInline = assistantVm::rewriteInlineDraft,
               modifier = Modifier.weight(1f),
             )
           }

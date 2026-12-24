@@ -39,6 +39,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.security.MessageDigest
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -73,13 +74,41 @@ class GeminiAiLogicProvider @Inject constructor(
 
   override val providerId: AiProviderId = AiProviderId.GEMINI
 
-  // Kept lazy for simple no-tool text calls (used as reference default; tool-enabled calls construct lazily per request).
-  private val defaultPrimary by lazy {
-    buildModel(GEMINI_PRIMARY_MODEL, ThinkingLevel.LOW, "", emptyList(), 4096)
+  private data class ModelCacheKey(
+    val modelName: String,
+    val level: ThinkingLevel,
+    val systemPromptDigest: String,
+    val toolNames: String,
+    val maxOutputTokens: Int,
+  )
+
+  private val modelCacheLock = Any()
+  private val modelCache = object : LinkedHashMap<ModelCacheKey, GenerativeModel>(8, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ModelCacheKey, GenerativeModel>?): Boolean = size > 6
   }
 
-  private val defaultFallback by lazy {
-    buildModel(GEMINI_FALLBACK_MODEL, ThinkingLevel.MINIMAL, "", emptyList(), 4096)
+  private fun getOrCreateModel(
+    modelName: String,
+    level: ThinkingLevel,
+    systemPrompt: String,
+    tools: List<ToolSchema>,
+    maxOutputTokens: Int,
+  ): GenerativeModel {
+    val digest = sha256Short(systemPrompt)
+    val toolNames = tools.asSequence().map { it.name }.sorted().joinToString(",")
+    val key = ModelCacheKey(modelName, level, digest, toolNames, maxOutputTokens)
+    synchronized(modelCacheLock) {
+      modelCache[key]?.let { return it }
+      return buildModel(modelName, level, systemPrompt, tools, maxOutputTokens).also {
+        modelCache[key] = it
+      }
+    }
+  }
+
+  private fun sha256Short(input: String): String {
+    if (input.isEmpty()) return "0"
+    val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+    return bytes.take(12).joinToString("") { "%02x".format(it) } + ":${input.length}"
   }
 
   override suspend fun listModels(): Result<List<AiModelInfo>> = Result.success(
@@ -105,7 +134,11 @@ class GeminiAiLogicProvider @Inject constructor(
 
   override fun stream(request: LlmRequest): Flow<StreamEvent> = flow {
     val primaryId = request.modelId.takeIf { it == GEMINI_FALLBACK_MODEL } ?: GEMINI_PRIMARY_MODEL
-    val primaryLevel = if (primaryId == GEMINI_FALLBACK_MODEL) ThinkingLevel.MINIMAL else ThinkingLevel.LOW
+    val primaryLevel = if (request.disableThinking || primaryId == GEMINI_FALLBACK_MODEL) {
+      ThinkingLevel.MINIMAL
+    } else {
+      ThinkingLevel.LOW
+    }
     val canFailover = primaryId != GEMINI_FALLBACK_MODEL
 
     val normalized = CompatHistory.normalize(request.messages)
@@ -121,20 +154,18 @@ class GeminiAiLogicProvider @Inject constructor(
         append(systemNotes.joinToString("\n\n"))
       }
     }
-    val nonSystemMessages = normalized.filter { it.role != LlmRole.SYSTEM }
+    val nonSystemMessages = ToolOutputPruner.pruneForHistory(
+      normalized.filter { it.role != LlmRole.SYSTEM },
+      keepRecentToolGroups = 2,
+      maxOldChars = 400,
+    )
 
     val primaryContents = buildContents(nonSystemMessages, primaryId)
     val primaryModel by lazy {
-      if (fullSystemPrompt.isBlank() && request.tools.isEmpty() && primaryId == GEMINI_PRIMARY_MODEL) {
-        defaultPrimary
-      } else if (fullSystemPrompt.isBlank() && request.tools.isEmpty() && primaryId == GEMINI_FALLBACK_MODEL) {
-        defaultFallback
-      } else {
-        buildModel(primaryId, primaryLevel, fullSystemPrompt, request.tools, request.maxOutputTokens)
-      }
+      getOrCreateModel(primaryId, primaryLevel, fullSystemPrompt, request.tools, request.maxOutputTokens)
     }
     val fallbackModel by lazy {
-      buildModel(GEMINI_FALLBACK_MODEL, ThinkingLevel.MINIMAL, fullSystemPrompt, request.tools, request.maxOutputTokens)
+      getOrCreateModel(GEMINI_FALLBACK_MODEL, ThinkingLevel.MINIMAL, fullSystemPrompt, request.tools, request.maxOutputTokens)
     }
 
     var emittedAnyOutput = false
@@ -235,9 +266,17 @@ class GeminiAiLogicProvider @Inject constructor(
         }
       }
       chunk.usageMetadata?.let { u ->
+        val cached = runCatching { u.cachedContentTokenCount }.getOrNull()
+        val thoughts = runCatching { u.thoughtsTokenCount }.getOrNull()
+        // Keep outputTokens = candidatesTokenCount and reasoningTokens = thoughtsTokenCount separately
+        // so UI totals never double-count reasoning tokens.
         lastUsage = LlmUsage(
           inputTokens = u.promptTokenCount ?: 0,
           outputTokens = u.candidatesTokenCount ?: 0,
+          cachedInputTokens = cached ?: 0,
+          cacheWriteTokens = 0,
+          cacheReported = cached != null,
+          reasoningTokens = thoughts,
         )
       }
     }

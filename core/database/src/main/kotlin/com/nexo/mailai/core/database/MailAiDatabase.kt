@@ -41,8 +41,13 @@ import javax.inject.Singleton
     AiMemoryEntity::class,
     QueuedMessageEntity::class,
     ReminderEntity::class,
+    EmailTemplateEntity::class,
+    LocalRuleEntity::class,
+    ChatFolderEntity::class,
+    UsageStatEntity::class,
+    UsageEventEntity::class,
   ],
-  version = 3,
+  version = 6,
   exportSchema = false,
 )
 abstract class MailAiDatabase : RoomDatabase() {
@@ -51,6 +56,11 @@ abstract class MailAiDatabase : RoomDatabase() {
   abstract fun outboxDao(): OutboxDao
   abstract fun chatDao(): ChatDao
   abstract fun reminderDao(): ReminderDao
+  abstract fun emailTemplateDao(): EmailTemplateDao
+  abstract fun localRuleDao(): LocalRuleDao
+  abstract fun chatFolderDao(): ChatFolderDao
+  abstract fun usageStatDao(): UsageStatDao
+  abstract fun usageEventDao(): UsageEventDao
 
   companion object {
     val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -92,6 +102,113 @@ abstract class MailAiDatabase : RoomDatabase() {
         db.execSQL("ALTER TABLE chat_messages ADD COLUMN webSourcesJson TEXT NOT NULL DEFAULT '[]'")
       }
     }
+
+    val MIGRATION_3_4 = object : Migration(3, 4) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE outbox ADD COLUMN htmlBody TEXT")
+        db.execSQL("ALTER TABLE outbox ADD COLUMN scheduledAtMs INTEGER NOT NULL DEFAULT 0")
+
+        db.execSQL("ALTER TABLE chat_conversations ADD COLUMN folder TEXT")
+        db.execSQL("ALTER TABLE chat_conversations ADD COLUMN tagsJson TEXT NOT NULL DEFAULT '[]'")
+        db.execSQL("ALTER TABLE chat_conversations ADD COLUMN parentConversationId TEXT")
+        db.execSQL("ALTER TABLE chat_conversations ADD COLUMN forkedFromMessageId TEXT")
+
+        db.execSQL("ALTER TABLE chat_messages ADD COLUMN isPinned INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE chat_messages ADD COLUMN feedback TEXT")
+
+        db.execSQL(
+          """CREATE TABLE IF NOT EXISTS email_templates (
+            id TEXT NOT NULL PRIMARY KEY,
+            accountId TEXT NOT NULL,
+            name TEXT NOT NULL,
+            body TEXT NOT NULL,
+            shortcut TEXT NOT NULL DEFAULT '',
+            updatedAtMs INTEGER NOT NULL
+          )""".trimIndent(),
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS index_email_templates_accountId_updatedAtMs ON email_templates (accountId, updatedAtMs)",
+        )
+
+        db.execSQL(
+          """CREATE TABLE IF NOT EXISTS local_rules (
+            id TEXT NOT NULL PRIMARY KEY,
+            accountId TEXT NOT NULL,
+            name TEXT NOT NULL,
+            fromContains TEXT NOT NULL DEFAULT '',
+            subjectContains TEXT NOT NULL DEFAULT '',
+            action TEXT NOT NULL DEFAULT 'MARK_READ',
+            labelId TEXT,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            createdAtMs INTEGER NOT NULL
+          )""".trimIndent(),
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS index_local_rules_accountId_enabled ON local_rules (accountId, enabled)",
+        )
+
+        db.execSQL(
+          """CREATE TABLE IF NOT EXISTS chat_folders (
+            id TEXT NOT NULL PRIMARY KEY,
+            accountId TEXT NOT NULL,
+            name TEXT NOT NULL,
+            colorHex TEXT NOT NULL DEFAULT '#7B8CFF',
+            iconKey TEXT NOT NULL DEFAULT 'folder',
+            createdAtMs INTEGER NOT NULL
+          )""".trimIndent(),
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS index_chat_folders_accountId_createdAtMs ON chat_folders (accountId, createdAtMs)",
+        )
+
+        db.execSQL(
+          """CREATE TABLE IF NOT EXISTS usage_stats (
+            statKey TEXT NOT NULL PRIMARY KEY,
+            count INTEGER NOT NULL,
+            updatedAtMs INTEGER NOT NULL
+          )""".trimIndent(),
+        )
+      }
+    }
+
+    val MIGRATION_4_5 = object : Migration(4, 5) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE chat_messages ADD COLUMN promptTokens INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE chat_messages ADD COLUMN completionTokens INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE chat_messages ADD COLUMN reasoningContent TEXT")
+        db.execSQL("ALTER TABLE chat_messages ADD COLUMN contextSummary TEXT")
+      }
+    }
+
+    val MIGRATION_5_6 = object : Migration(5, 6) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE chat_messages ADD COLUMN cachedInputTokens INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE chat_messages ADD COLUMN cacheWriteTokens INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE chat_messages ADD COLUMN cacheReported INTEGER NOT NULL DEFAULT 0")
+        db.execSQL(
+          """CREATE TABLE IF NOT EXISTS usage_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+            conversationId TEXT NOT NULL,
+            turnId TEXT NOT NULL,
+            providerName TEXT NOT NULL,
+            model TEXT NOT NULL,
+            inputTokens INTEGER NOT NULL,
+            outputTokens INTEGER NOT NULL,
+            cachedTokens INTEGER NOT NULL DEFAULT 0,
+            cacheWriteTokens INTEGER NOT NULL DEFAULT 0,
+            reasoningTokens INTEGER,
+            cacheReported INTEGER NOT NULL DEFAULT 0,
+            createdAtMs INTEGER NOT NULL
+          )""".trimIndent(),
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS index_usage_events_conversationId_createdAtMs ON usage_events (conversationId, createdAtMs)",
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS index_usage_events_createdAtMs ON usage_events (createdAtMs)",
+        )
+      }
+    }
   }
 }
 
@@ -116,9 +233,31 @@ class UserPreferencesDataSource @Inject constructor(
     val SHOW_TODO_PILL = booleanPreferencesKey("show_todo_pill")
     val SEARCH_DEPTH = stringPreferencesKey("search_depth")
     val DISABLED_SEARCH_PROVIDERS = stringSetPreferencesKey("disabled_search_providers")
+    val SYNC_ENABLED = booleanPreferencesKey("sync_enabled")
+    val SYNC_INTERVAL_MIN = intPreferencesKey("sync_interval_minutes")
+    val SYNC_WIFI_ONLY = booleanPreferencesKey("sync_wifi_only")
+    val NOTIFY_NEW_MAIL = booleanPreferencesKey("notify_new_mail")
+    val NOTIFY_IMPORTANT_ONLY = booleanPreferencesKey("notify_important_only")
+    val VIP_SENDERS = stringSetPreferencesKey("vip_senders")
+    val AUTO_FALLBACK_KILO = booleanPreferencesKey("auto_fallback_kilo")
+    val ACCOUNT_SIGNATURES_JSON = stringPreferencesKey("account_signatures_json")
+    val CUSTOM_ABOUT_ME = stringPreferencesKey("custom_about_me")
+    val CUSTOM_RESPONSE_STYLE = stringPreferencesKey("custom_response_style")
+    val SHOW_CACHE_BADGE = booleanPreferencesKey("show_cache_badge")
+    val DEFER_TOOLS = booleanPreferencesKey("defer_tools")
+    val AUTO_COMPACT_TOKENS = intPreferencesKey("auto_compact_tokens")
+    val LAST_NOTIFIED_THREAD_IDS = stringSetPreferencesKey("last_notified_thread_ids")
   }
 
+  private val prefsJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+
   val preferences: Flow<AppPreferences> = context.mailAiDataStore.data.map { p ->
+    val sigMap: Map<String, String> = p[Keys.ACCOUNT_SIGNATURES_JSON]?.let { raw ->
+      runCatching {
+        prefsJson.decodeFromString<Map<String, String>>(raw)
+      }.getOrDefault(emptyMap())
+    } ?: emptyMap()
+
     AppPreferences(
       themeMode = p[Keys.THEME]?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() } ?: ThemeMode.DARK,
       activeAccountId = p[Keys.ACTIVE_ACCOUNT],
@@ -134,6 +273,19 @@ class UserPreferencesDataSource @Inject constructor(
       showTodoPill = p[Keys.SHOW_TODO_PILL] ?: true,
       searchDepth = p[Keys.SEARCH_DEPTH]?.let { runCatching { SearchDepth.valueOf(it) }.getOrNull() } ?: SearchDepth.STANDARD,
       disabledSearchProviders = p[Keys.DISABLED_SEARCH_PROVIDERS] ?: emptySet(),
+      syncEnabled = p[Keys.SYNC_ENABLED] ?: false,
+      syncIntervalMinutes = p[Keys.SYNC_INTERVAL_MIN] ?: 60,
+      syncWifiOnly = p[Keys.SYNC_WIFI_ONLY] ?: false,
+      notifyNewMail = p[Keys.NOTIFY_NEW_MAIL] ?: true,
+      notifyImportantOnly = p[Keys.NOTIFY_IMPORTANT_ONLY] ?: false,
+      vipSenders = p[Keys.VIP_SENDERS] ?: emptySet(),
+      autoFallbackToKilo = p[Keys.AUTO_FALLBACK_KILO] ?: true,
+      accountSignatures = sigMap,
+      customAboutMe = p[Keys.CUSTOM_ABOUT_ME].orEmpty(),
+      customResponseStyle = p[Keys.CUSTOM_RESPONSE_STYLE].orEmpty(),
+      showCacheBadge = p[Keys.SHOW_CACHE_BADGE] ?: true,
+      deferTools = p[Keys.DEFER_TOOLS] ?: true,
+      autoCompactTokens = p[Keys.AUTO_COMPACT_TOKENS] ?: 0,
     )
   }
 
@@ -197,6 +349,74 @@ class UserPreferencesDataSource @Inject constructor(
       prefs[Keys.DISABLED_SEARCH_PROVIDERS] = current
     }
   }
+
+  suspend fun setSyncSettings(
+    enabled: Boolean,
+    intervalMinutes: Int,
+    wifiOnly: Boolean,
+    notifyNewMail: Boolean,
+    notifyImportantOnly: Boolean,
+  ) {
+    context.mailAiDataStore.edit {
+      it[Keys.SYNC_ENABLED] = enabled
+      it[Keys.SYNC_INTERVAL_MIN] = intervalMinutes.coerceIn(15, 720)
+      it[Keys.SYNC_WIFI_ONLY] = wifiOnly
+      it[Keys.NOTIFY_NEW_MAIL] = notifyNewMail
+      it[Keys.NOTIFY_IMPORTANT_ONLY] = notifyImportantOnly
+    }
+  }
+
+  suspend fun setVipSenders(senders: Set<String>) {
+    context.mailAiDataStore.edit {
+      it[Keys.VIP_SENDERS] = senders.map { s -> s.trim().lowercase() }.filter { s -> s.isNotBlank() }.toSet()
+    }
+  }
+
+  suspend fun setAutoFallbackToKilo(enabled: Boolean) {
+    context.mailAiDataStore.edit { it[Keys.AUTO_FALLBACK_KILO] = enabled }
+  }
+
+  suspend fun setAccountSignature(accountId: String, signature: String) {
+    if (accountId.isBlank()) return
+    context.mailAiDataStore.edit { p ->
+      val current = p[Keys.ACCOUNT_SIGNATURES_JSON]?.let { raw ->
+        runCatching { prefsJson.decodeFromString<Map<String, String>>(raw) }.getOrDefault(emptyMap())
+      }?.toMutableMap() ?: mutableMapOf()
+      if (signature.isBlank()) current.remove(accountId) else current[accountId] = signature.trim()
+      p[Keys.ACCOUNT_SIGNATURES_JSON] = prefsJson.encodeToString(
+        kotlinx.serialization.serializer<Map<String, String>>(),
+        current,
+      )
+    }
+  }
+
+  suspend fun setCustomInstructions(aboutMe: String, responseStyle: String) {
+    context.mailAiDataStore.edit {
+      it[Keys.CUSTOM_ABOUT_ME] = aboutMe.trim().take(2000)
+      it[Keys.CUSTOM_RESPONSE_STYLE] = responseStyle.trim().take(2000)
+    }
+  }
+
+  suspend fun setShowCacheBadge(enabled: Boolean) {
+    context.mailAiDataStore.edit { it[Keys.SHOW_CACHE_BADGE] = enabled }
+  }
+
+  suspend fun setDeferTools(enabled: Boolean) {
+    context.mailAiDataStore.edit { it[Keys.DEFER_TOOLS] = enabled }
+  }
+
+  suspend fun setAutoCompactTokens(tokens: Int) {
+    context.mailAiDataStore.edit { it[Keys.AUTO_COMPACT_TOKENS] = tokens.coerceIn(0, 200_000) }
+  }
+
+  suspend fun markThreadIdsNotified(ids: Set<String>) {
+    context.mailAiDataStore.edit { p ->
+      val merged = (p[Keys.LAST_NOTIFIED_THREAD_IDS] ?: emptySet()) + ids
+      p[Keys.LAST_NOTIFIED_THREAD_IDS] = merged.toList().takeLast(200).toSet()
+    }
+  }
+
+  val notifiedThreadIds: Flow<Set<String>> = context.mailAiDataStore.data.map { it[Keys.LAST_NOTIFIED_THREAD_IDS] ?: emptySet() }
 }
 
 @Module
@@ -206,7 +426,13 @@ object DatabaseModule {
   @Singleton
   fun provideDatabase(@ApplicationContext context: Context): MailAiDatabase =
     Room.databaseBuilder(context, MailAiDatabase::class.java, "mailai.db")
-      .addMigrations(MailAiDatabase.MIGRATION_1_2, MailAiDatabase.MIGRATION_2_3)
+      .addMigrations(
+        MailAiDatabase.MIGRATION_1_2,
+        MailAiDatabase.MIGRATION_2_3,
+        MailAiDatabase.MIGRATION_3_4,
+        MailAiDatabase.MIGRATION_4_5,
+        MailAiDatabase.MIGRATION_5_6,
+      )
       .fallbackToDestructiveMigrationOnDowngrade(dropAllTables = true)
       .build()
 
@@ -215,4 +441,9 @@ object DatabaseModule {
   @Provides fun provideOutboxDao(db: MailAiDatabase): OutboxDao = db.outboxDao()
   @Provides fun provideChatDao(db: MailAiDatabase): ChatDao = db.chatDao()
   @Provides fun provideReminderDao(db: MailAiDatabase): ReminderDao = db.reminderDao()
+  @Provides fun provideEmailTemplateDao(db: MailAiDatabase): EmailTemplateDao = db.emailTemplateDao()
+  @Provides fun provideLocalRuleDao(db: MailAiDatabase): LocalRuleDao = db.localRuleDao()
+  @Provides fun provideChatFolderDao(db: MailAiDatabase): ChatFolderDao = db.chatFolderDao()
+  @Provides fun provideUsageStatDao(db: MailAiDatabase): UsageStatDao = db.usageStatDao()
+  @Provides fun provideUsageEventDao(db: MailAiDatabase): UsageEventDao = db.usageEventDao()
 }

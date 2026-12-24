@@ -1,12 +1,16 @@
 package com.nexo.mailai.feature.thread.impl
 
 import android.annotation.SuppressLint
+import android.content.Intent
+import android.net.Uri
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,6 +25,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -32,8 +37,11 @@ import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.MarkEmailUnread
+import androidx.compose.material.icons.filled.PersonSearch
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Unsubscribe
 import androidx.compose.material.icons.outlined.StarOutline
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -43,6 +51,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -53,9 +63,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -66,17 +78,26 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import com.nexo.mailai.core.common.AppDispatchers
+import com.nexo.mailai.core.common.formatByteSize
 import com.nexo.mailai.core.common.formatMailTimestamp
 import com.nexo.mailai.core.common.runCatchingCancellable
+import com.nexo.mailai.core.database.EmailTemplateDao
 import com.nexo.mailai.core.database.MailDao
 import com.nexo.mailai.core.database.UserPreferencesDataSource
 import com.nexo.mailai.core.designsystem.MailAiPalette
 import com.nexo.mailai.core.designsystem.SenderAvatar
+import com.nexo.mailai.core.model.EmailTemplate
+import com.nexo.mailai.core.model.MailAttachment
 import com.nexo.mailai.core.model.MailMessage
 import com.nexo.mailai.core.model.ThreadDetail
 import com.nexo.mailai.core.network.AccountTokenProvider
 import com.nexo.mailai.core.network.GmailApiService
 import com.nexo.mailai.core.network.GmailMimeCodec
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
 import com.nexo.mailai.core.network.toAppError
 import com.nexo.mailai.feature.assistant.api.AiTextHelper
 import com.nexo.mailai.feature.inbox.api.MailRepository
@@ -126,6 +147,22 @@ class ThreadRepositoryImpl @Inject constructor(
     runCatchingCancellable {
       mailDao.saveAiSummary(accountId, threadId, summary, System.currentTimeMillis())
     }
+
+  override suspend fun downloadAttachment(
+    accountId: String,
+    messageId: String,
+    attachmentId: String,
+  ): Result<ByteArray> = runCatchingCancellable {
+    withContext(dispatchers.io) {
+      val token = tokenProvider.getAccessToken(accountId).getOrThrow()
+      val dto = try {
+        api.getAttachment("Bearer $token", messageId, attachmentId)
+      } catch (e: Throwable) {
+        throw e.toAppError()
+      }
+      GmailMimeCodec.decodeBase64UrlBytes(dto.data)
+    }
+  }
 }
 
 @Module
@@ -143,6 +180,10 @@ data class ThreadUiState(
   val isSummarizing: Boolean = false,
   val summaryError: String? = null,
   val errorMessage: String? = null,
+  val quickTemplates: List<EmailTemplate> = emptyList(),
+  val downloadingAttachmentId: String? = null,
+  val unsubscribing: Boolean = false,
+  val unsubscribed: Boolean = false,
 )
 
 @HiltViewModel
@@ -151,6 +192,9 @@ class ThreadViewModel @Inject constructor(
   private val mailRepo: MailRepository,
   private val aiTextHelper: AiTextHelper,
   private val prefs: UserPreferencesDataSource,
+  private val templateDao: EmailTemplateDao,
+  private val okHttpClient: OkHttpClient,
+  private val dispatchers: AppDispatchers,
 ) : ViewModel() {
 
   private val _uiState = MutableStateFlow(ThreadUiState())
@@ -158,17 +202,57 @@ class ThreadViewModel @Inject constructor(
 
   fun load(accountId: String, threadId: String) {
     viewModelScope.launch {
-      _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+      _uiState.update { it.copy(isLoading = true, errorMessage = null, unsubscribed = false) }
+      val templates = runCatching {
+        templateDao.getTemplates(accountId).map {
+          EmailTemplate(it.id, it.accountId, it.name, it.body, it.shortcut, it.updatedAtMs)
+        }
+      }.getOrDefault(emptyList())
       threadRepo.getThreadDetail(accountId, threadId)
         .onSuccess { detail ->
           _uiState.update {
-            it.copy(isLoading = false, thread = detail, summaryText = detail.cachedAiSummary)
+            it.copy(
+              isLoading = false,
+              thread = detail,
+              summaryText = detail.cachedAiSummary,
+              quickTemplates = templates,
+            )
           }
           mailRepo.setUnread(accountId, threadId, false)
         }
         .onFailure { e ->
           _uiState.update { it.copy(isLoading = false, errorMessage = e.localizedMessage ?: "Không thể tải nội dung thư.") }
         }
+    }
+  }
+
+  fun downloadAttachment(accountId: String, att: MailAttachment, onReady: (ByteArray) -> Unit, onError: (String) -> Unit) {
+    viewModelScope.launch {
+      _uiState.update { it.copy(downloadingAttachmentId = att.id) }
+      threadRepo.downloadAttachment(accountId, att.messageId, att.id)
+        .onSuccess { bytes ->
+          _uiState.update { it.copy(downloadingAttachmentId = null) }
+          onReady(bytes)
+        }
+        .onFailure { e ->
+          _uiState.update { it.copy(downloadingAttachmentId = null) }
+          onError(e.localizedMessage ?: "Không thể tải tệp đính kèm.")
+        }
+    }
+  }
+
+  fun unsubscribeOneClick(url: String, onResult: (Boolean, String) -> Unit) {
+    viewModelScope.launch {
+      _uiState.update { it.copy(unsubscribing = true) }
+      val ok = withContext(dispatchers.io) {
+        runCatching {
+          val body = "List-Unsubscribe=One-Click".toRequestBody("application/x-www-form-urlencoded".toMediaType())
+          val req = Request.Builder().url(url).post(body).build()
+          okHttpClient.newCall(req).execute().use { resp -> resp.isSuccessful }
+        }.getOrDefault(false)
+      }
+      _uiState.update { it.copy(unsubscribing = false, unsubscribed = ok) }
+      onResult(ok, if (ok) "Đã gửi yêu cầu hủy đăng ký." else "Hủy đăng ký tự động thất bại — hãy mở liên kết.")
     }
   }
 
@@ -228,15 +312,23 @@ fun ThreadDetailScreen(
   onBack: () -> Unit,
   onReply: (to: String, subject: String, body: String, replyThreadId: String, inReplyTo: String?) -> Unit,
   onAskAi: (threadId: String, subject: String) -> Unit,
+  onContactBrief: (contactEmail: String, contactName: String) -> Unit = { _, _ -> },
   showBackButton: Boolean = true,
   viewModel: ThreadViewModel = hiltViewModel(),
 ) {
   val state by viewModel.uiState.collectAsStateWithLifecycle()
+  val context = LocalContext.current
+  val snackbarHostState = remember { SnackbarHostState() }
+  val scope = rememberCoroutineScope()
+  var previewAttachment by remember { mutableStateOf<Pair<MailAttachment, File>?>(null) }
+  var showUnsubConfirm by remember { mutableStateOf(false) }
+
   LaunchedEffect(accountId, threadId) {
     viewModel.load(accountId, threadId)
   }
 
   Scaffold(
+    snackbarHost = { SnackbarHost(snackbarHostState) },
     containerColor = MaterialTheme.colorScheme.background,
     topBar = {
       TopAppBar(
@@ -278,12 +370,41 @@ fun ThreadDetailScreen(
           tonalElevation = 2.dp,
           modifier = Modifier.fillMaxWidth(),
         ) {
-          Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier
-              .navigationBarsPadding()
-              .padding(horizontal = 16.dp, vertical = 10.dp),
-          ) {
+          Column(modifier = Modifier.navigationBarsPadding()) {
+            // 1.5 Quick Replies bar from EmailTemplateDao (with 2 concise defaults)
+            val replyChips = remember(state.quickTemplates) {
+              if (state.quickTemplates.isNotEmpty()) state.quickTemplates.take(4)
+              else listOf(
+                EmailTemplate("def_ok", accountId, "Đã nhận", "Cảm ơn bạn, mình đã nhận được thông tin."),
+                EmailTemplate("def_later", accountId, "Sẽ phản hồi sau", "Cảm ơn bạn đã gửi. Mình sẽ kiểm tra và phản hồi sớm nhất."),
+              )
+            }
+            Row(
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            ) {
+              replyChips.forEach { tpl ->
+                AssistChip(
+                  onClick = {
+                    onReply(
+                      lastMsg.fromEmail,
+                      if (lastMsg.subject.startsWith("Re:", true)) lastMsg.subject else "Re: ${lastMsg.subject}",
+                      tpl.body,
+                      threadId,
+                      lastMsg.rfcMessageId,
+                    )
+                  },
+                  label = { Text(tpl.name, maxLines = 1) },
+                )
+              }
+            }
+            Row(
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+            ) {
             OutlinedButton(
               onClick = {
                 onReply(
@@ -334,6 +455,7 @@ fun ThreadDetailScreen(
               Text("Chuyển", maxLines = 1)
             }
           }
+          }
         }
       }
     },
@@ -367,7 +489,11 @@ fun ThreadDetailScreen(
               color = MaterialTheme.colorScheme.onBackground,
             )
             Spacer(Modifier.height(10.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            val lastSender = thread.messages.lastOrNull()
+            Row(
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              modifier = Modifier.horizontalScroll(rememberScrollState()),
+            ) {
               AssistChip(
                 onClick = viewModel::summarize,
                 leadingIcon = { Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp)) },
@@ -380,6 +506,56 @@ fun ThreadDetailScreen(
                 label = { Text("Hỏi AI về thư này") },
                 modifier = Modifier.testTag("thread_ask_ai_chip"),
               )
+              if (lastSender != null && lastSender.fromEmail.isNotBlank()) {
+                AssistChip(
+                  onClick = { onContactBrief(lastSender.fromEmail, lastSender.fromName) },
+                  leadingIcon = { Icon(Icons.Filled.PersonSearch, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                  label = { Text("Tóm tắt liên hệ") },
+                  modifier = Modifier.testTag("thread_contact_brief_chip"),
+                )
+              }
+            }
+          }
+
+          // 1.4 One-Tap Unsubscribe Banner
+          if (!thread.unsubscribeUrl.isNullOrBlank() || !thread.unsubscribeMailto.isNullOrBlank()) {
+            item {
+              Surface(
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth(),
+              ) {
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                ) {
+                  Icon(Icons.Filled.Unsubscribe, contentDescription = null, modifier = Modifier.size(18.dp))
+                  Spacer(Modifier.width(8.dp))
+                  Text(
+                    text = if (state.unsubscribed) "Đã gửi yêu cầu hủy đăng ký" else "Email bản tin — có thể hủy đăng ký nhanh",
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.weight(1f),
+                  )
+                  if (!state.unsubscribed) {
+                    TextButton(
+                      onClick = {
+                        val url = thread.unsubscribeUrl
+                        if (thread.unsubscribePostOneClick && !url.isNullOrBlank()) {
+                          viewModel.unsubscribeOneClick(url) { _, msg ->
+                            scope.launch { snackbarHostState.showSnackbar(msg) }
+                          }
+                        } else {
+                          showUnsubConfirm = true
+                        }
+                      },
+                      enabled = !state.unsubscribing,
+                      modifier = Modifier.testTag("thread_unsubscribe_button"),
+                    ) {
+                      Text(if (state.unsubscribing) "Đang hủy…" else "Hủy đăng ký")
+                    }
+                  }
+                }
+              }
             }
           }
 
@@ -408,17 +584,70 @@ fun ThreadDetailScreen(
           }
 
           items(thread.messages, key = { it.messageId }) { msg ->
-            MessageCard(message = msg)
+            MessageCard(
+              message = msg,
+              downloadingAttachmentId = state.downloadingAttachmentId,
+              onOpenAttachment = { att ->
+                viewModel.downloadAttachment(
+                  accountId = accountId,
+                  att = att,
+                  onReady = { bytes ->
+                    val file = AttachmentFileHelper.writeToCache(context, att, bytes)
+                    previewAttachment = att to file
+                  },
+                  onError = { err -> scope.launch { snackbarHostState.showSnackbar(err) } },
+                )
+              },
+            )
           }
           item { Spacer(Modifier.height(24.dp)) }
         }
       }
     }
   }
+
+  previewAttachment?.let { (att, file) ->
+    AttachmentPreviewDialog(
+      attachment = att,
+      file = file,
+      onSave = {
+        AttachmentFileHelper.saveToDownloads(context, file, att.fileName, att.mimeType)
+          .onSuccess { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } }
+          .onFailure { err -> scope.launch { snackbarHostState.showSnackbar(err.localizedMessage ?: "Lỗi lưu tệp") } }
+      },
+      onShare = { AttachmentFileHelper.shareFile(context, file, att.mimeType) },
+      onDismiss = { previewAttachment = null },
+    )
+  }
+
+  if (showUnsubConfirm) {
+    val thread = state.thread
+    AlertDialog(
+      onDismissRequest = { showUnsubConfirm = false },
+      title = { Text("Hủy đăng ký nhận thư?") },
+      text = { Text("MailAI sẽ mở liên kết hủy đăng ký từ người gửi này để bạn xác nhận.") },
+      confirmButton = {
+        TextButton(onClick = {
+          showUnsubConfirm = false
+          val target = thread?.unsubscribeUrl ?: thread?.unsubscribeMailto
+          if (!target.isNullOrBlank()) {
+            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target))) }
+          }
+        }) { Text("Mở liên kết") }
+      },
+      dismissButton = {
+        TextButton(onClick = { showUnsubConfirm = false }) { Text("Đóng") }
+      },
+    )
+  }
 }
 
 @Composable
-private fun MessageCard(message: MailMessage) {
+private fun MessageCard(
+  message: MailMessage,
+  downloadingAttachmentId: String? = null,
+  onOpenAttachment: (MailAttachment) -> Unit = {},
+) {
   var showHtml by remember(message.messageId) { mutableStateOf(!message.htmlBody.isNullOrBlank()) }
   Surface(
     color = MaterialTheme.colorScheme.surfaceContainer,
@@ -470,17 +699,32 @@ private fun MessageCard(message: MailMessage) {
         Spacer(Modifier.height(10.dp))
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
           message.attachments.forEach { att ->
+            val isLoadingAtt = downloadingAttachmentId == att.id
             Surface(
               color = MaterialTheme.colorScheme.surfaceContainerHighest,
               shape = RoundedCornerShape(10.dp),
+              modifier = Modifier
+                .fillMaxWidth()
+                .clickable(enabled = !isLoadingAtt) { onOpenAttachment(att) }
+                .testTag("attachment_chip_${att.id}"),
             ) {
               Row(
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
               ) {
-                Icon(Icons.Filled.AttachFile, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(att.fileName, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (isLoadingAtt) {
+                  CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                } else {
+                  Icon(Icons.Filled.AttachFile, contentDescription = "Tệp đính kèm", modifier = Modifier.size(16.dp))
+                }
+                Spacer(Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(att.fileName, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                  if (att.sizeBytes > 0L) {
+                    Text(formatByteSize(att.sizeBytes), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                  }
+                }
+                Text("Xem", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
               }
             }
           }

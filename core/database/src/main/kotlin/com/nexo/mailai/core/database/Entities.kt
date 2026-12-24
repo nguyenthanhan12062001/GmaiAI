@@ -71,6 +71,8 @@ data class OutboxEntity(
   val lastError: String?,
   val createdAtMs: Long,
   val retryCount: Int,
+  val htmlBody: String? = null,
+  val scheduledAtMs: Long = 0L,
 )
 
 @Entity(
@@ -94,6 +96,10 @@ data class ChatConversationEntity(
   val compactSummary: String?,
   val taskStatus: String = "idle",
   val taskPauseReason: String? = null,
+  val folder: String? = null,
+  val tagsJson: String = "[]",
+  val parentConversationId: String? = null,
+  val forkedFromMessageId: String? = null,
 )
 
 @Entity(
@@ -123,6 +129,15 @@ data class ChatMessageEntity(
   val chatHistoryMatchesJson: String = "[]",
   val memoryReceiptsJson: String = "[]",
   val webSourcesJson: String = "[]",
+  val isPinned: Boolean = false,
+  val feedback: String? = null,
+  val promptTokens: Int = 0,
+  val completionTokens: Int = 0,
+  val cachedInputTokens: Int = 0,
+  val cacheWriteTokens: Int = 0,
+  val cacheReported: Boolean = false,
+  val reasoningContent: String? = null,
+  val contextSummary: String? = null,
 )
 
 @Entity(
@@ -168,5 +183,76 @@ data class ReminderEntity(
   val triggerAtMs: Long,
   val repeat: String = "NONE",
   val isCancelled: Boolean = false,
+  val createdAtMs: Long,
+)
+
+@Entity(
+  tableName = "email_templates",
+  indices = [Index(value = ["accountId", "updatedAtMs"])],
+)
+data class EmailTemplateEntity(
+  @PrimaryKey val id: String,
+  val accountId: String,
+  val name: String,
+  val body: String,
+  val shortcut: String = "",
+  val updatedAtMs: Long,
+)
+
+@Entity(
+  tableName = "local_rules",
+  indices = [Index(value = ["accountId", "enabled"])],
+)
+data class LocalRuleEntity(
+  @PrimaryKey val id: String,
+  val accountId: String,
+  val name: String,
+  val fromContains: String = "",
+  val subjectContains: String = "",
+  val action: String = "MARK_READ",
+  val labelId: String? = null,
+  val enabled: Boolean = true,
+  val createdAtMs: Long,
+)
+
+@Entity(
+  tableName = "chat_folders",
+  indices = [Index(value = ["accountId", "createdAtMs"])],
+)
+data class ChatFolderEntity(
+  @PrimaryKey val id: String,
+  val accountId: String,
+  val name: String,
+  val colorHex: String = "#7B8CFF",
+  val iconKey: String = "folder",
+  val createdAtMs: Long,
+)
+
+@Entity(tableName = "usage_stats")
+data class UsageStatEntity(
+  @PrimaryKey val statKey: String,
+  val count: Int,
+  val updatedAtMs: Long,
+)
+
+@Entity(
+  tableName = "usage_events",
+  indices = [
+    Index(value = ["conversationId", "createdAtMs"]),
+    Index(value = ["createdAtMs"]),
+  ],
+)
+data class UsageEventEntity(
+  @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+  val conversationId: String,
+  val turnId: String,
+  val providerName: String,
+  val model: String,
+  val inputTokens: Long,
+  val outputTokens: Long,
+  val cachedTokens: Long = 0L,
+  val cacheWriteTokens: Long = 0L,
+  val reasoningTokens: Long? = null,
+  val cacheReported: Boolean = false,
   val createdAtMs: Long,
 )

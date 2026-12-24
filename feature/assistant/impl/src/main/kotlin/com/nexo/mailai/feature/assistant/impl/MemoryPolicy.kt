@@ -97,14 +97,36 @@ internal object MemoryPromptBuilder {
   const val MAX_PROMPT_ITEMS = 20
   const val MAX_PROMPT_CHARS = 4_000
 
+  /** Scales memory prompt character budget to the model's effective context window. */
+  fun budgetFor(contextLimitTokens: Int): Int = when {
+    contextLimitTokens <= 0 -> 2_200
+    contextLimitTokens < 16_384 -> 1_200
+    contextLimitTokens < 32_768 -> 2_200
+    contextLimitTokens < 65_536 -> 3_000
+    else -> MAX_PROMPT_CHARS
+  }
+
+  data class PromptSelection(
+    val picked: List<AiMemoryItem>,
+    val overflowCount: Int,
+  )
+
   fun selectForPrompt(
     memories: List<AiMemoryItem>,
     query: String,
     maxItems: Int = MAX_PROMPT_ITEMS,
     maxChars: Int = MAX_PROMPT_CHARS,
     nowMs: Long = System.currentTimeMillis(),
-  ): List<AiMemoryItem> {
-    if (memories.isEmpty()) return emptyList()
+  ): List<AiMemoryItem> = selectWithOverflow(memories, query, maxItems, maxChars, nowMs).picked
+
+  fun selectWithOverflow(
+    memories: List<AiMemoryItem>,
+    query: String,
+    maxItems: Int = MAX_PROMPT_ITEMS,
+    maxChars: Int = MAX_PROMPT_CHARS,
+    nowMs: Long = System.currentTimeMillis(),
+  ): PromptSelection {
+    if (memories.isEmpty()) return PromptSelection(emptyList(), 0)
     val eligible = memories.filter { item ->
       if (!item.isEnabled) return@filter false
       if (!item.triggerOnly) return@filter true
@@ -125,7 +147,16 @@ internal object MemoryPromptBuilder {
       picked += item
       totalChars += entryCost
     }
-    return picked
+    val overflow = (eligible.size - picked.size).coerceAtLeast(0)
+    return PromptSelection(picked, overflow)
+  }
+
+  /** Returns only IDs that genuinely matched the user query (prevents inflating filler memory scores). */
+  fun matchedIdsForQuery(memories: List<AiMemoryItem>, query: String): List<String> {
+    if (query.isBlank()) return emptyList()
+    return memories
+      .filter { MemoryMatch.relevance(it.content, it.keywords, query) > 0.0 }
+      .map { it.id }
   }
 
   /** Returns IDs of oldest unpinned enabled entries that should be soft-disabled when exceeding [maxCount]. */

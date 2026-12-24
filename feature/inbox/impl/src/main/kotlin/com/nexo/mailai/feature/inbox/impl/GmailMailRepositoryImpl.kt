@@ -4,11 +4,13 @@ import com.nexo.mailai.core.common.AppDispatchers
 import com.nexo.mailai.core.common.AppError
 import com.nexo.mailai.core.common.runCatchingCancellable
 import com.nexo.mailai.core.database.AccountDao
+import com.nexo.mailai.core.database.LocalRuleDao
 import com.nexo.mailai.core.database.MailDao
 import com.nexo.mailai.core.database.MailLabelEntity
 import com.nexo.mailai.core.database.MailThreadEntity
 import com.nexo.mailai.core.database.OutboxDao
 import com.nexo.mailai.core.database.OutboxEntity
+import com.nexo.mailai.core.model.LocalRuleAction
 import com.nexo.mailai.core.model.MailFolder
 import com.nexo.mailai.core.model.MailLabel
 import com.nexo.mailai.core.model.MailThreadSummary
@@ -45,6 +47,7 @@ class GmailMailRepositoryImpl @Inject constructor(
   private val accountDao: AccountDao,
   private val mailDao: MailDao,
   private val outboxDao: OutboxDao,
+  private val localRuleDao: LocalRuleDao,
   private val json: Json,
   private val dispatchers: AppDispatchers,
 ) : MailRepository {
@@ -144,8 +147,41 @@ class GmailMailRepositoryImpl @Inject constructor(
           )
         }
         mailDao.upsertThreads(entities)
+        if (pageToken == null && searchQuery.isBlank() &&
+          (folder == MailFolder.ALL_INBOXES || folder == MailFolder.PRIMARY)
+        ) {
+          applyLocalRules(accountId, summaries)
+        }
       }
       listDto.nextPageToken
+    }
+  }
+
+  private suspend fun applyLocalRules(accountId: String, summaries: List<MailThreadSummary>) {
+    val rules = runCatching { localRuleDao.getEnabledRules(accountId) }.getOrDefault(emptyList())
+    if (rules.isEmpty()) return
+    for (s in summaries) {
+      for (rule in rules) {
+        val fromMatch = rule.fromContains.isBlank() ||
+          s.senderEmail.contains(rule.fromContains.trim(), ignoreCase = true) ||
+          s.senderName.contains(rule.fromContains.trim(), ignoreCase = true)
+        val subjMatch = rule.subjectContains.isBlank() ||
+          s.subject.contains(rule.subjectContains.trim(), ignoreCase = true)
+        if (!fromMatch || !subjMatch) continue
+        if (rule.fromContains.isBlank() && rule.subjectContains.isBlank()) continue
+        when (runCatching { LocalRuleAction.valueOf(rule.action) }.getOrNull()) {
+          LocalRuleAction.MARK_READ -> if (s.isUnread) runCatching { setUnread(accountId, s.threadId, false) }
+          LocalRuleAction.STAR -> if (!s.isStarred) runCatching { setStarred(accountId, s.threadId, true) }
+          LocalRuleAction.ARCHIVE -> runCatching { archiveThread(accountId, s.threadId) }
+          LocalRuleAction.APPLY_LABEL -> {
+            val labelId = rule.labelId?.takeIf { it.isNotBlank() }
+            if (labelId != null && labelId !in s.labelIds) {
+              runCatching { modifyLabels(accountId, s.threadId, addLabelIds = listOf(labelId), removeLabelIds = emptyList()) }
+            }
+          }
+          null -> Unit
+        }
+      }
     }
   }
 
@@ -299,6 +335,8 @@ class GmailMailRepositoryImpl @Inject constructor(
         lastError = item.lastError,
         createdAtMs = item.createdAtMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
         retryCount = item.retryCount,
+        htmlBody = item.htmlBody,
+        scheduledAtMs = item.scheduledAtMs,
       ),
     )
   }
@@ -308,8 +346,10 @@ class GmailMailRepositoryImpl @Inject constructor(
       val accountEmail = accountDao.getAccounts().firstOrNull { it.accountId == accountId }?.email
         ?: throw AppError.AuthExpired()
       var sentCount = 0
+      val nowMs = System.currentTimeMillis()
       val pending = outboxDao.getPendingItems(accountId)
       for (entity in pending) {
+        if (entity.scheduledAtMs > nowMs) continue
         val toList = runCatching { json.decodeFromString<List<String>>(entity.toJson) }.getOrDefault(emptyList())
         val ccList = runCatching { json.decodeFromString<List<String>>(entity.ccJson) }.getOrDefault(emptyList())
         val bccList = runCatching { json.decodeFromString<List<String>>(entity.bccJson) }.getOrDefault(emptyList())
@@ -323,6 +363,7 @@ class GmailMailRepositoryImpl @Inject constructor(
           subject = entity.subject,
           body = entity.body,
           inReplyTo = entity.inReplyToHeader,
+          htmlBody = entity.htmlBody,
         )
         runCatching {
           withAuth(accountId) { auth ->
@@ -395,6 +436,8 @@ class GmailMailRepositoryImpl @Inject constructor(
     lastError = lastError,
     createdAtMs = createdAtMs,
     retryCount = retryCount,
+    htmlBody = htmlBody,
+    scheduledAtMs = scheduledAtMs,
   )
 }
 

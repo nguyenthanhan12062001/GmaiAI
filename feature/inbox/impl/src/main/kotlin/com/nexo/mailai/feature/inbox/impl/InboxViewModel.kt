@@ -49,7 +49,10 @@ data class InboxUiState(
   val nextPageToken: String? = null,
   val errorMessage: String? = null,
   val isAuthError: Boolean = false,
-)
+  val selectedThreadIds: Set<String> = emptySet(),
+) {
+  val isSelectionMode: Boolean get() = selectedThreadIds.isNotEmpty()
+}
 
 sealed interface InboxUiEvent {
   data class SelectFolder(val folder: MailFolder, val customLabelId: String? = null, val customLabelName: String? = null) : InboxUiEvent
@@ -62,10 +65,20 @@ sealed interface InboxUiEvent {
   data object RetryOutbox : InboxUiEvent
   data class DeleteOutboxItem(val id: String) : InboxUiEvent
   data object DismissError : InboxUiEvent
+  // Bulk selection (1.4)
+  data class ToggleSelectThread(val threadId: String) : InboxUiEvent
+  data object SelectAllVisible : InboxUiEvent
+  data object ClearSelection : InboxUiEvent
+  data object BulkArchive : InboxUiEvent
+  data object BulkTrash : InboxUiEvent
+  data object BulkMarkRead : InboxUiEvent
+  data class BulkApplyLabel(val labelId: String, val labelName: String) : InboxUiEvent
+  data class UndoAction(val token: String) : InboxUiEvent
 }
 
 sealed interface InboxEffect {
   data class ShowMessage(val text: String) : InboxEffect
+  data class ShowUndo(val text: String, val undoToken: String) : InboxEffect
   data class RequireReLogin(val email: String?) : InboxEffect
 }
 
@@ -85,6 +98,7 @@ class InboxViewModel @Inject constructor(
 
   private val folderFlow = MutableStateFlow(MailFolder.PRIMARY to (null as String?))
   private var searchJob: Job? = null
+  private val undoCallbacks = linkedMapOf<String, suspend () -> Unit>()
 
   init {
     viewModelScope.launch {
@@ -220,6 +234,85 @@ class InboxViewModel @Inject constructor(
         mailRepo.deleteOutboxItem(event.id)
       }
       InboxUiEvent.DismissError -> _uiState.update { it.copy(errorMessage = null, isAuthError = false) }
+      is InboxUiEvent.ToggleSelectThread -> _uiState.update { st ->
+        val next = st.selectedThreadIds.toMutableSet()
+        if (!next.add(event.threadId)) next.remove(event.threadId)
+        st.copy(selectedThreadIds = next)
+      }
+      InboxUiEvent.SelectAllVisible -> _uiState.update { st ->
+        st.copy(selectedThreadIds = st.threads.map { it.threadId }.toSet())
+      }
+      InboxUiEvent.ClearSelection -> _uiState.update { it.copy(selectedThreadIds = emptySet()) }
+      InboxUiEvent.BulkArchive -> if (accountId != null) performBulkArchive(accountId)
+      InboxUiEvent.BulkTrash -> if (accountId != null) performBulkTrash(accountId)
+      InboxUiEvent.BulkMarkRead -> if (accountId != null) performBulkMarkRead(accountId)
+      is InboxUiEvent.BulkApplyLabel -> if (accountId != null) performBulkLabel(accountId, event.labelId, event.labelName)
+      is InboxUiEvent.UndoAction -> {
+        val cb = undoCallbacks.remove(event.token) ?: return
+        viewModelScope.launch {
+          cb()
+          if (accountId != null) refreshInternal(accountId, showSpinner = false, refreshLabels = false)
+        }
+      }
+    }
+  }
+
+  private fun registerUndo(action: suspend () -> Unit): String {
+    val token = "undo_${System.nanoTime()}"
+    if (undoCallbacks.size > 8) {
+      undoCallbacks.remove(undoCallbacks.keys.first())
+    }
+    undoCallbacks[token] = action
+    return token
+  }
+
+  private fun performBulkArchive(accountId: String) {
+    val ids = _uiState.value.selectedThreadIds.toList()
+    if (ids.isEmpty()) return
+    _uiState.update { it.copy(selectedThreadIds = emptySet()) }
+    viewModelScope.launch {
+      ids.forEach { mailRepo.archiveThread(accountId, it) }
+      val token = registerUndo {
+        ids.forEach { mailRepo.modifyLabels(accountId, it, addLabelIds = listOf("INBOX"), removeLabelIds = emptyList()) }
+      }
+      _effects.send(InboxEffect.ShowUndo("Đã lưu trữ ${ids.size} cuộc trò chuyện", token))
+    }
+  }
+
+  private fun performBulkTrash(accountId: String) {
+    val ids = _uiState.value.selectedThreadIds.toList()
+    if (ids.isEmpty()) return
+    _uiState.update { it.copy(selectedThreadIds = emptySet()) }
+    viewModelScope.launch {
+      ids.forEach { mailRepo.trashThread(accountId, it) }
+      val token = registerUndo {
+        ids.forEach { mailRepo.untrashThread(accountId, it) }
+      }
+      _effects.send(InboxEffect.ShowUndo("Đã chuyển ${ids.size} thư vào Thùng rác", token))
+    }
+  }
+
+  private fun performBulkMarkRead(accountId: String) {
+    val ids = _uiState.value.selectedThreadIds.toList()
+    if (ids.isEmpty()) return
+    val previouslyUnread = _uiState.value.threads.filter { it.threadId in ids && it.isUnread }.map { it.threadId }
+    _uiState.update { it.copy(selectedThreadIds = emptySet()) }
+    viewModelScope.launch {
+      ids.forEach { mailRepo.setUnread(accountId, it, false) }
+      val token = registerUndo {
+        previouslyUnread.forEach { mailRepo.setUnread(accountId, it, true) }
+      }
+      _effects.send(InboxEffect.ShowUndo("Đã đánh dấu đọc ${ids.size} thư", token))
+    }
+  }
+
+  private fun performBulkLabel(accountId: String, labelId: String, labelName: String) {
+    val ids = _uiState.value.selectedThreadIds.toList()
+    if (ids.isEmpty()) return
+    _uiState.update { it.copy(selectedThreadIds = emptySet()) }
+    viewModelScope.launch {
+      ids.forEach { mailRepo.modifyLabels(accountId, it, addLabelIds = listOf(labelId), removeLabelIds = emptyList()) }
+      _effects.send(InboxEffect.ShowMessage("Đã gắn nhãn \"$labelName\" cho ${ids.size} thư"))
     }
   }
 
@@ -227,19 +320,29 @@ class InboxViewModel @Inject constructor(
     viewModelScope.launch {
       when (action) {
         SwipeAction.ARCHIVE -> mailRepo.archiveThread(accountId, thread.threadId)
-          .onSuccess { _effects.send(InboxEffect.ShowMessage("Đã lưu trữ cuộc trò chuyện")) }
+          .onSuccess {
+            val token = registerUndo {
+              mailRepo.modifyLabels(accountId, thread.threadId, addLabelIds = listOf("INBOX"), removeLabelIds = emptyList())
+            }
+            _effects.send(InboxEffect.ShowUndo("Đã lưu trữ cuộc trò chuyện", token))
+          }
           .onFailure { handleError(it) }
         SwipeAction.TOGGLE_READ -> mailRepo.setUnread(accountId, thread.threadId, !thread.isUnread)
           .onSuccess {
+            val prev = thread.isUnread
+            val token = registerUndo { mailRepo.setUnread(accountId, thread.threadId, prev) }
             _effects.send(
-              InboxEffect.ShowMessage(if (thread.isUnread) "Đã đánh dấu đã đọc" else "Đã đánh dấu chưa đọc"),
+              InboxEffect.ShowUndo(if (thread.isUnread) "Đã đánh dấu đã đọc" else "Đã đánh dấu chưa đọc", token),
             )
           }
           .onFailure { handleError(it) }
         SwipeAction.STAR -> mailRepo.setStarred(accountId, thread.threadId, !thread.isStarred)
           .onFailure { handleError(it) }
         SwipeAction.TRASH -> mailRepo.trashThread(accountId, thread.threadId)
-          .onSuccess { _effects.send(InboxEffect.ShowMessage("Đã chuyển vào Thùng rác")) }
+          .onSuccess {
+            val token = registerUndo { mailRepo.untrashThread(accountId, thread.threadId) }
+            _effects.send(InboxEffect.ShowUndo("Đã chuyển vào Thùng rác", token))
+          }
           .onFailure { handleError(it) }
         SwipeAction.NONE -> Unit
       }

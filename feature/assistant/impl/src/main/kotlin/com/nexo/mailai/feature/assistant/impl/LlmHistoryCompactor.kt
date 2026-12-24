@@ -9,7 +9,7 @@ import com.nexo.mailai.core.model.MessageRole
  * and safe local fallback when network or quota is unavailable.
  */
 internal object LlmHistoryCompactor {
-  private const val MAX_INPUT_CHARS = 24_000
+  private const val MAX_INPUT_CHARS = 14_000
   private const val MIN_SPLIT_CHARS = 1_024
   private const val MAX_SUMMARY_CHARS = 6_000
   private const val COMPACT_PROMPT =
@@ -30,12 +30,18 @@ internal object LlmHistoryCompactor {
     return runCatchingCancellable {
       val partials = mutableListOf<String>()
       suspend fun requestSummary(chunk: String): String {
+        val compactModelId = if (provider.providerId == com.nexo.mailai.core.model.AiProviderId.GEMINI) {
+          GEMINI_FALLBACK_MODEL
+        } else {
+          modelId
+        }
         val req = LlmRequest(
           systemPrompt = COMPACT_PROMPT,
           messages = listOf(LlmMessage(LlmRole.USER, chunk)),
           tools = emptyList(),
-          modelId = modelId,
+          modelId = compactModelId,
           maxOutputTokens = 1_536,
+          disableThinking = true,
         )
         val out = StringBuilder()
         provider.stream(req).collect { ev ->

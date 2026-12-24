@@ -17,20 +17,20 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nexo.mailai.core.model.ThemeMode
 
-// Palette carefully sampled from the 3 dark-mode Gmail reference screenshots.
+// Refined surface hierarchy for clean, spacious dark & light modes (dexuatui2).
 object MailAiPalette {
-  val DarkCanvas = Color(0xFF121318)
-  val DarkSurface = Color(0xFF191B22)
-  val DarkDrawer = Color(0xFF1E2027)
-  val DarkPillSearch = Color(0xFF20232E)
-  val DarkBottomBar = Color(0xFF1E2029)
-  val DarkCard = Color(0xFF1D202A)
-  val DarkCardElevated = Color(0xFF252936)
-  val DarkDivider = Color(0xFF2E313D)
+  val DarkCanvas = Color(0xFF0F1117)
+  val DarkSurface = Color(0xFF14161E)
+  val DarkDrawer = Color(0xFF191C26)
+  val DarkPillSearch = Color(0xFF1D202B)
+  val DarkBottomBar = Color(0xFF161922)
+  val DarkCard = Color(0xFF181B24)
+  val DarkCardElevated = Color(0xFF212532)
+  val DarkDivider = Color(0xFF2A2E3B)
 
   // Slate-indigo active pill & Extended FAB ("Soạn thư")
   val SlateIndigo = Color(0xFF414865)
-  val SlateIndigoSoft = Color(0xFF353B54)
+  val SlateIndigoSoft = Color(0xFF31374F)
   val SlateIndigoOn = Color(0xFFEAEDFF)
 
   // Mint green unread / promotions badge ("4 mới", "4 mục mới")
@@ -38,16 +38,17 @@ object MailAiPalette {
   val MintBadgeText = Color(0xFF0B2415)
 
   // Text colors
-  val DarkOnSurface = Color(0xFFE5E7EE)
-  val DarkOnSurfaceVariant = Color(0xFFA2A8B8)
+  val DarkOnSurface = Color(0xFFE7E9F0)
+  val DarkOnSurfaceVariant = Color(0xFF9EA5B7)
   val DarkSectionLabel = Color(0xFFB8BDC9)
 
   // Status colors
   val WarningAmber = Color(0xFFF4B400)
   val ErrorCoral = Color(0xFFFF8B80)
   val SuccessMint = Color(0xFF81C995)
+  val CodeCanvasDark = Color(0xFF0B0D12)
 
-  // Pastel circular avatars matching screenshot 1
+  // Pastel circular avatars
   val AvatarPastels = listOf(
     Color(0xFF8A96E3), // Lavender
     Color(0xFFF4B400), // Amber
@@ -62,13 +63,13 @@ object MailAiPalette {
   val AvatarTextDark = Color(0xFF14161D)
 
   // Light mode companion palette
-  val LightCanvas = Color(0xFFF5F6FA)
+  val LightCanvas = Color(0xFFF6F7FB)
   val LightSurface = Color(0xFFFFFFFF)
-  val LightPill = Color(0xFFE8ECF5)
+  val LightPill = Color(0xFFE9EDF6)
   val LightAccent = Color(0xFF3B4B80)
   val LightAccentContainer = Color(0xFFDCE2FA)
   val LightOnSurface = Color(0xFF1A1C24)
-  val LightOnSurfaceVariant = Color(0xFF5A6072)
+  val LightOnSurfaceVariant = Color(0xFF565D70)
   val LightDivider = Color(0xFFDDE1EC)
 }
 
@@ -89,7 +90,7 @@ private val MailAiDarkColors = darkColorScheme(
   onSurface = MailAiPalette.DarkOnSurface,
   surfaceVariant = MailAiPalette.DarkPillSearch,
   onSurfaceVariant = MailAiPalette.DarkOnSurfaceVariant,
-  surfaceContainerLowest = Color(0xFF0E0F14),
+  surfaceContainerLowest = MailAiPalette.CodeCanvasDark,
   surfaceContainerLow = MailAiPalette.DarkSurface,
   surfaceContainer = MailAiPalette.DarkCard,
   surfaceContainerHigh = MailAiPalette.DarkDrawer,
@@ -117,11 +118,11 @@ private val MailAiLightColors = lightColorScheme(
   onSurface = MailAiPalette.LightOnSurface,
   surfaceVariant = MailAiPalette.LightPill,
   onSurfaceVariant = MailAiPalette.LightOnSurfaceVariant,
-  surfaceContainerLowest = Color.White,
+  surfaceContainerLowest = Color(0xFFF3F5FA),
   surfaceContainerLow = Color(0xFFF9FAFD),
   surfaceContainer = Color(0xFFF1F3F9),
-  surfaceContainerHigh = Color(0xFFECEFF6),
-  surfaceContainerHighest = Color(0xFFE4E8F2),
+  surfaceContainerHigh = Color(0xFFEBEEF6),
+  surfaceContainerHighest = Color(0xFFE2E6F1),
   outline = Color(0xFF757B8E),
   outlineVariant = MailAiPalette.LightDivider,
 )
@@ -160,7 +161,7 @@ val MailAiTypography = Typography(
     fontFamily = BodyFontFamily,
     fontWeight = FontWeight.Normal,
     fontSize = 15.sp,
-    lineHeight = 22.sp,
+    lineHeight = 23.sp,
   ),
   bodyMedium = TextStyle(
     fontFamily = BodyFontFamily,
@@ -200,6 +201,18 @@ val MailAiShapes = Shapes(
   large = RoundedCornerShape(24.dp),
   extraLarge = RoundedCornerShape(28.dp),
 )
+
+/** Dedicated shape & border tokens for Chat AI bubbles, composer pill, and rich content cards. */
+object MailAiChatShapes {
+  val UserBubble = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 6.dp)
+  val ComposerPill = RoundedCornerShape(26.dp)
+  val RichCard = RoundedCornerShape(16.dp)
+  val CodeBlock = RoundedCornerShape(14.dp)
+  val Callout = RoundedCornerShape(12.dp)
+  val CompactStrip = RoundedCornerShape(12.dp)
+  val HairlineWidth = 0.75.dp
+  const val SoftBorderAlpha = 0.32f
+}
 
 @Composable
 fun MailAiTheme(

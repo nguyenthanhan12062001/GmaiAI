@@ -1,8 +1,11 @@
 package com.nexo.mailai.feature.assistant.impl
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,12 +28,14 @@ import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.MailOutline
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.PushPin
@@ -45,6 +50,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -68,6 +74,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.nexo.mailai.core.designsystem.MailAiChatShapes
 import com.nexo.mailai.core.designsystem.MailAiPalette
 import com.nexo.mailai.core.model.AgentStep
 import com.nexo.mailai.core.model.AiArtifact
@@ -75,6 +82,7 @@ import com.nexo.mailai.core.model.AiModelInfo
 import com.nexo.mailai.core.model.AiPersona
 import com.nexo.mailai.core.model.AiProviderId
 import com.nexo.mailai.core.model.ChatConversation
+import com.nexo.mailai.core.model.ChatFolder
 import com.nexo.mailai.core.model.EmailCitation
 import com.nexo.mailai.core.model.PendingAction
 import com.nexo.mailai.core.model.SearchDepth
@@ -87,7 +95,9 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
-/** Contextual Drawer for Tab Chat: search, new chat, Today / 7 days / Older groups, rename/pin/delete. */
+private val DEFAULT_CHAT_FOLDERS = listOf("Công việc", "Tài chính", "Du lịch")
+
+/** Contextual Drawer for Tab Chat with Folders/Tags, content search, and filter chips (6.2). */
 @Composable
 fun ChatHistoryDrawerContent(
   conversations: List<ChatConversation>,
@@ -100,14 +110,41 @@ fun ChatHistoryDrawerContent(
   onTogglePin: (String, Boolean) -> Unit,
   onDeleteChat: (String) -> Unit,
   onOpenSettings: () -> Unit,
+  contentMatchIds: Set<String> = emptySet(),
+  filterChip: String = "ALL",
+  selectedFolder: String? = null,
+  folders: List<ChatFolder> = emptyList(),
+  reminderConversationIds: Set<String> = emptySet(),
+  onFilterChipChange: (String) -> Unit = {},
+  onSelectFolder: (String?) -> Unit = {},
+  onMoveToFolder: (String, String?) -> Unit = { _, _ -> },
+  onCreateFolder: (String) -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   var renameTarget by remember { mutableStateOf<ChatConversation?>(null) }
   var renameText by remember { mutableStateOf("") }
+  var moveTarget by remember { mutableStateOf<ChatConversation?>(null) }
+  var showCreateFolderDialog by remember { mutableStateOf(false) }
+  var newFolderName by remember { mutableStateOf("") }
 
-  val filtered = remember(conversations, searchQuery) {
-    if (searchQuery.isBlank()) conversations
-    else conversations.filter { it.title.contains(searchQuery, ignoreCase = true) }
+  val allFolderNames = remember(folders) {
+    (DEFAULT_CHAT_FOLDERS + folders.map { it.name }).distinct()
+  }
+
+  val filtered = remember(conversations, searchQuery, contentMatchIds, filterChip, selectedFolder, reminderConversationIds) {
+    conversations.filter { c ->
+      val matchSearch = searchQuery.isBlank() ||
+        c.title.contains(searchQuery, ignoreCase = true) ||
+        c.id in contentMatchIds
+      val matchFolder = selectedFolder == null || c.folder.equals(selectedFolder, ignoreCase = true)
+      val matchChip = when (filterChip) {
+        "PINNED" -> c.isPinned
+        "HAS_THREAD" -> !c.attachedThreadId.isNullOrBlank()
+        "HAS_REMINDER" -> c.id in reminderConversationIds
+        else -> true
+      }
+      matchSearch && matchFolder && matchChip
+    }
   }
   val now = System.currentTimeMillis()
   val pinned = filtered.filter { it.isPinned }
@@ -137,6 +174,9 @@ fun ChatHistoryDrawerContent(
         color = MaterialTheme.colorScheme.onSurface,
         modifier = Modifier.weight(1f),
       )
+      IconButton(onClick = { showCreateFolderDialog = true }) {
+        Icon(Icons.Outlined.CreateNewFolder, contentDescription = "Tạo thư mục", modifier = Modifier.size(20.dp))
+      }
       IconButton(
         onClick = onNewChat,
         modifier = Modifier.testTag("chat_drawer_new_button"),
@@ -148,47 +188,113 @@ fun ChatHistoryDrawerContent(
     OutlinedTextField(
       value = searchQuery,
       onValueChange = onSearchChange,
-      placeholder = { Text("Tìm cuộc trò chuyện…") },
+      placeholder = { Text("Tìm tiêu đề hoặc nội dung…") },
       leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
+      trailingIcon = if (searchQuery.isNotBlank()) {
+        {
+          IconButton(onClick = { onSearchChange("") }) {
+            Icon(Icons.Outlined.Close, contentDescription = "Xóa tìm kiếm", modifier = Modifier.size(18.dp))
+          }
+        }
+      } else null,
       singleLine = true,
       shape = RoundedCornerShape(24.dp),
       modifier = Modifier
         .fillMaxWidth()
-        .padding(vertical = 6.dp)
+        .padding(vertical = 4.dp)
         .testTag("chat_drawer_search"),
     )
+
+    // Filter chips
+    Row(
+      horizontalArrangement = Arrangement.spacedBy(6.dp),
+      modifier = Modifier
+        .fillMaxWidth()
+        .horizontalScroll(rememberScrollState())
+        .padding(vertical = 2.dp),
+    ) {
+      listOf(
+        "ALL" to "Tất cả",
+        "PINNED" to "Đã ghim",
+        "HAS_THREAD" to "Có email",
+        "HAS_REMINDER" to "Có lời nhắc",
+      ).forEach { (key, label) ->
+        FilterChip(
+          selected = filterChip == key,
+          onClick = { onFilterChipChange(key) },
+          label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+        )
+      }
+    }
+
+    // Folders strip
+    Row(
+      horizontalArrangement = Arrangement.spacedBy(6.dp),
+      modifier = Modifier
+        .fillMaxWidth()
+        .horizontalScroll(rememberScrollState())
+        .padding(bottom = 4.dp),
+    ) {
+      FilterChip(
+        selected = selectedFolder == null,
+        onClick = { onSelectFolder(null) },
+        label = { Text("Mọi thư mục", style = MaterialTheme.typography.labelSmall) },
+      )
+      allFolderNames.forEach { folder ->
+        FilterChip(
+          selected = selectedFolder.equals(folder, ignoreCase = true),
+          onClick = { onSelectFolder(if (selectedFolder == folder) null else folder) },
+          leadingIcon = { Icon(Icons.Outlined.Folder, null, Modifier.size(14.dp)) },
+          label = { Text(folder, style = MaterialTheme.typography.labelSmall) },
+        )
+      }
+    }
 
     LazyColumn(modifier = Modifier.weight(1f)) {
       if (pinned.isNotEmpty()) {
         item { DrawerSectionLabel("Đã ghim") }
         items(pinned, key = { it.id }) { c ->
-          ConversationDrawerRow(c, c.id == activeConversationId, onSelectChat, {
-            renameTarget = c; renameText = c.title
-          }, onTogglePin, onDeleteChat)
+          ConversationDrawerRow(
+            c, c.id == activeConversationId, c.id in contentMatchIds && searchQuery.isNotBlank(),
+            onSelectChat, { renameTarget = c; renameText = c.title }, { moveTarget = c }, onTogglePin, onDeleteChat,
+          )
         }
       }
       if (today.isNotEmpty()) {
         item { DrawerSectionLabel("Hôm nay") }
         items(today, key = { it.id }) { c ->
-          ConversationDrawerRow(c, c.id == activeConversationId, onSelectChat, {
-            renameTarget = c; renameText = c.title
-          }, onTogglePin, onDeleteChat)
+          ConversationDrawerRow(
+            c, c.id == activeConversationId, c.id in contentMatchIds && searchQuery.isNotBlank(),
+            onSelectChat, { renameTarget = c; renameText = c.title }, { moveTarget = c }, onTogglePin, onDeleteChat,
+          )
         }
       }
       if (last7Days.isNotEmpty()) {
         item { DrawerSectionLabel("7 ngày qua") }
         items(last7Days, key = { it.id }) { c ->
-          ConversationDrawerRow(c, c.id == activeConversationId, onSelectChat, {
-            renameTarget = c; renameText = c.title
-          }, onTogglePin, onDeleteChat)
+          ConversationDrawerRow(
+            c, c.id == activeConversationId, c.id in contentMatchIds && searchQuery.isNotBlank(),
+            onSelectChat, { renameTarget = c; renameText = c.title }, { moveTarget = c }, onTogglePin, onDeleteChat,
+          )
         }
       }
       if (older.isNotEmpty()) {
         item { DrawerSectionLabel("Cũ hơn") }
         items(older, key = { it.id }) { c ->
-          ConversationDrawerRow(c, c.id == activeConversationId, onSelectChat, {
-            renameTarget = c; renameText = c.title
-          }, onTogglePin, onDeleteChat)
+          ConversationDrawerRow(
+            c, c.id == activeConversationId, c.id in contentMatchIds && searchQuery.isNotBlank(),
+            onSelectChat, { renameTarget = c; renameText = c.title }, { moveTarget = c }, onTogglePin, onDeleteChat,
+          )
+        }
+      }
+      if (filtered.isEmpty()) {
+        item {
+          Text(
+            text = "Không có hội thoại phù hợp.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(16.dp),
+          )
         }
       }
     }
@@ -232,6 +338,52 @@ fun ChatHistoryDrawerContent(
       },
     )
   }
+
+  moveTarget?.let { target ->
+    AlertDialog(
+      onDismissRequest = { moveTarget = null },
+      title = { Text("Chuyển vào thư mục") },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+          TextButton(onClick = { onMoveToFolder(target.id, null); moveTarget = null }) {
+            Text("Không thuộc thư mục")
+          }
+          allFolderNames.forEach { f ->
+            TextButton(onClick = { onMoveToFolder(target.id, f); moveTarget = null }) {
+              Text(if (target.folder == f) "✓ $f" else f)
+            }
+          }
+        }
+      },
+      confirmButton = { TextButton(onClick = { moveTarget = null }) { Text("Đóng") } },
+    )
+  }
+
+  if (showCreateFolderDialog) {
+    AlertDialog(
+      onDismissRequest = { showCreateFolderDialog = false },
+      title = { Text("Tạo thư mục mới") },
+      text = {
+        OutlinedTextField(
+          value = newFolderName,
+          onValueChange = { newFolderName = it },
+          placeholder = { Text("Ví dụ: Dự án A") },
+          singleLine = true,
+          modifier = Modifier.fillMaxWidth(),
+        )
+      },
+      confirmButton = {
+        TextButton(onClick = {
+          if (newFolderName.isNotBlank()) onCreateFolder(newFolderName.trim())
+          newFolderName = ""
+          showCreateFolderDialog = false
+        }) { Text("Tạo") }
+      },
+      dismissButton = {
+        TextButton(onClick = { showCreateFolderDialog = false }) { Text("Hủy") }
+      },
+    )
+  }
 }
 
 @Composable
@@ -244,12 +396,15 @@ private fun DrawerSectionLabel(text: String) {
   )
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ConversationDrawerRow(
   conversation: ChatConversation,
   selected: Boolean,
+  matchedInContent: Boolean,
   onSelect: (String) -> Unit,
   onRename: () -> Unit,
+  onMoveFolder: () -> Unit,
   onTogglePin: (String, Boolean) -> Unit,
   onDelete: (String) -> Unit,
 ) {
@@ -259,10 +414,13 @@ private fun ConversationDrawerRow(
     modifier = Modifier
       .fillMaxWidth()
       .padding(vertical = 2.dp)
-      .height(48.dp)
+      .height(50.dp)
       .clip(RoundedCornerShape(24.dp))
       .background(if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer)
-      .clickable { onSelect(conversation.id) }
+      .combinedClickable(
+        onClick = { onSelect(conversation.id) },
+        onLongClick = { menuOpen = true },
+      )
       .padding(start = 14.dp, end = 4.dp),
   ) {
     Icon(
@@ -272,14 +430,28 @@ private fun ConversationDrawerRow(
       modifier = Modifier.size(18.dp),
     )
     Spacer(Modifier.width(10.dp))
-    Text(
-      text = conversation.title,
-      style = MaterialTheme.typography.bodyMedium,
-      color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
-      maxLines = 1,
-      overflow = TextOverflow.Ellipsis,
-      modifier = Modifier.weight(1f),
-    )
+    Column(modifier = Modifier.weight(1f)) {
+      Text(
+        text = conversation.title,
+        style = MaterialTheme.typography.bodyMedium,
+        color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+      val meta = listOfNotNull(
+        conversation.folder?.takeIf { it.isNotBlank() },
+        if (matchedInContent) "Khớp nội dung" else null,
+        if (conversation.parentConversationId != null) "Nhánh" else null,
+      ).joinToString(" · ")
+      if (meta.isNotBlank()) {
+        Text(
+          text = meta,
+          style = MaterialTheme.typography.labelSmall,
+          color = if (matchedInContent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 1,
+        )
+      }
+    }
     Box {
       IconButton(onClick = { menuOpen = true }) {
         Icon(Icons.Outlined.MoreVert, contentDescription = "Tùy chọn hội thoại", modifier = Modifier.size(18.dp))
@@ -292,6 +464,11 @@ private fun ConversationDrawerRow(
           text = { Text(if (conversation.isPinned) "Bỏ ghim" else "Ghim") },
           leadingIcon = { Icon(Icons.Outlined.PushPin, null) },
           onClick = { menuOpen = false; onTogglePin(conversation.id, !conversation.isPinned) },
+        )
+        DropdownMenuItem(
+          text = { Text("Chuyển thư mục") },
+          leadingIcon = { Icon(Icons.Outlined.Folder, null) },
+          onClick = { menuOpen = false; onMoveFolder() },
         )
         DropdownMenuItem(
           text = { Text("Xóa", color = MaterialTheme.colorScheme.error) },
@@ -349,7 +526,7 @@ fun ChatPersonalizationDropdown(
       )
       if (conversation?.providerId == AiProviderId.KILO_FREE && kiloModels.isNotEmpty()) {
         HorizontalDivider()
-        kiloModels.take(6).forEach { m ->
+        kiloModels.forEach { m ->
           DropdownMenuItem(
             text = { Text(m.displayName, maxLines = 1, overflow = TextOverflow.Ellipsis) },
             onClick = { expanded = false; onSelectModel(m.id) },
@@ -393,7 +570,7 @@ fun ChatPersonalizationDropdown(
   }
 }
 
-/** Antigravity-style expandable Activity Block ("Đã xử lý trong Xs · N bước ▾"). */
+/** Collapsible Thinking Trace summary bar + timeline (3.6). */
 @Composable
 fun ActivityBlock(
   steps: List<AgentStep>,
@@ -406,7 +583,7 @@ fun ActivityBlock(
   var expanded by remember { mutableStateOf(isRunning) }
   val secs = (durationMs / 1000.0).coerceAtLeast(0.1)
   val header = if (isRunning) "Đang xử lý · ${steps.size} bước"
-  else "Đã xử lý trong ${"%.1f".format(secs)}s · ${steps.size} bước"
+  else "Đã thực hiện ${steps.size} bước · ${"%.1f".format(secs)}s"
 
   Surface(
     shape = RoundedCornerShape(14.dp),
@@ -510,6 +687,12 @@ fun CitationPills(
 fun PendingApprovalCard(
   action: PendingAction,
   status: InlineDraftStatus = InlineDraftStatus(),
+  editState: InlineDraftEditState? = null,
+  onEditStateChange: ((InlineDraftEditState) -> Unit)? = null,
+  senderSuggestions: List<String> = emptyList(),
+  onQuerySenders: ((String) -> Unit)? = null,
+  accountSignature: String = "",
+  onAiRewrite: (suspend (String, String, String) -> Result<String>)? = null,
   onApprove: (overridePayloadJson: String?) -> Unit,
   onDeny: (String) -> Unit,
   onOpenCompose: ((to: String, subject: String, body: String) -> Unit)? = null,
@@ -525,6 +708,12 @@ fun PendingApprovalCard(
       initialBody = parsed.body,
       status = status,
       isApprovalMode = true,
+      editState = editState,
+      onEditStateChange = onEditStateChange,
+      senderSuggestions = senderSuggestions,
+      onQuerySenders = onQuerySenders,
+      accountSignature = accountSignature,
+      onAiRewrite = onAiRewrite,
       onSend = { to, subject, body ->
         onApprove(buildSendEmailPayloadJson(to, subject, body, parsed.replyToThreadId))
       },
@@ -539,13 +728,22 @@ fun PendingApprovalCard(
   var denyNote by remember { mutableStateOf("") }
 
   Surface(
-    shape = RoundedCornerShape(16.dp),
-    color = MaterialTheme.colorScheme.surfaceContainerHighest,
-    tonalElevation = 4.dp,
+    shape = MailAiChatShapes.RichCard,
+    color = MaterialTheme.colorScheme.surfaceContainerLow,
+    border = BorderStroke(MailAiChatShapes.HairlineWidth, MaterialTheme.colorScheme.outlineVariant.copy(alpha = MailAiChatShapes.SoftBorderAlpha)),
+    tonalElevation = 2.dp,
     modifier = modifier.fillMaxWidth(),
   ) {
     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-      Text(action.title, style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold), color = MaterialTheme.colorScheme.onSurface)
+      Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+          action.title,
+          style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+          color = MaterialTheme.colorScheme.onSurface,
+          modifier = Modifier.weight(1f),
+        )
+        ActionImpactBadge(action.tier, action.toolName)
+      }
       Text(action.summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
       if (denyMode) {
         OutlinedTextField(
@@ -577,9 +775,17 @@ fun PendingApprovalCard(
 fun ArtifactCard(
   artifact: AiArtifact,
   status: InlineDraftStatus = InlineDraftStatus(),
+  editState: InlineDraftEditState? = null,
+  onEditStateChange: ((InlineDraftEditState) -> Unit)? = null,
+  senderSuggestions: List<String> = emptyList(),
+  onQuerySenders: ((String) -> Unit)? = null,
+  accountSignature: String = "",
+  replyContextSubject: String? = null,
+  onAiRewrite: (suspend (String, String, String) -> Result<String>)? = null,
   onOpenCompose: (to: String, subject: String, body: String) -> Unit,
-  onSaveDraft: (to: String, subject: String, body: String) -> Unit = { _, _, _ -> },
-  onSendDraft: (to: String, subject: String, body: String) -> Unit = { _, _, _ -> },
+  onSaveDraft: (to: String, cc: String, bcc: String, subject: String, body: String, attachments: List<String>) -> Unit = { _, _, _, _, _, _ -> },
+  onSendDraft: (to: String, cc: String, bcc: String, subject: String, body: String, attachments: List<String>) -> Unit = { _, _, _, _, _, _ -> },
+  onOpenSentThread: (() -> Unit)? = null,
   modifier: Modifier = Modifier,
 ) {
   if (artifact.kind == "draft") {
@@ -590,10 +796,21 @@ fun ArtifactCard(
       initialSubject = artifact.subject.orEmpty(),
       initialBody = artifact.content,
       isSent = artifact.isSent,
+      sentAtMs = artifact.sentAtMs,
       status = status,
-      onSend = onSendDraft,
-      onSaveDraft = onSaveDraft,
+      replyContextSubject = replyContextSubject,
+      accountSignature = accountSignature,
+      editState = editState,
+      onEditStateChange = onEditStateChange,
+      senderSuggestions = senderSuggestions,
+      onQuerySenders = onQuerySenders,
+      onAiRewrite = onAiRewrite,
+      onSend = { to, subj, body -> onSendDraft(to, "", "", subj, body, emptyList()) },
+      onSendWithExtras = onSendDraft,
+      onSaveDraft = { to, subj, body -> onSaveDraft(to, "", "", subj, body, emptyList()) },
+      onSaveDraftWithExtras = onSaveDraft,
       onOpenCompose = onOpenCompose,
+      onOpenSentThread = onOpenSentThread,
       modifier = modifier,
     )
     return
@@ -610,7 +827,7 @@ fun ArtifactCard(
         Spacer(Modifier.width(8.dp))
         Text(artifact.title, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
       }
-      Text(artifact.content.take(220), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+      Text(artifact.content.take(260), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
   }
 }

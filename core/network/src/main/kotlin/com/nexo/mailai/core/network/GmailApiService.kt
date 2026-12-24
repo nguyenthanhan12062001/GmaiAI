@@ -69,6 +69,12 @@ data class GmailBodyDto(
 )
 
 @JsonClass(generateAdapter = true)
+data class GmailAttachmentDto(
+  val size: Long? = null,
+  val data: String? = null,
+)
+
+@JsonClass(generateAdapter = true)
 data class GmailLabelsListDto(
   val labels: List<GmailLabelDto>? = null,
 )
@@ -196,4 +202,11 @@ interface GmailApiService {
     @Header("Authorization") auth: String,
     @Body request: GmailDraftSendRequestDto,
   ): GmailMessageDto
+
+  @GET("gmail/v1/users/me/messages/{messageId}/attachments/{id}")
+  suspend fun getAttachment(
+    @Header("Authorization") auth: String,
+    @Path("messageId") messageId: String,
+    @Path("id") attachmentId: String,
+  ): GmailAttachmentDto
 }

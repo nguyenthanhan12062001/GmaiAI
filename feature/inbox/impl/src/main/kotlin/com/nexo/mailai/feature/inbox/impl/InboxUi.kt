@@ -1,7 +1,9 @@
 package com.nexo.mailai.feature.inbox.impl
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,9 +29,12 @@ import androidx.compose.material.icons.automirrored.outlined.Label
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MarkEmailRead
+import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.AllInbox
 import androidx.compose.material.icons.outlined.Delete
@@ -351,6 +356,20 @@ fun InboxScreen(
           contentPadding = PaddingValues(bottom = 96.dp),
           modifier = Modifier.fillMaxSize(),
         ) {
+          if (state.isSelectionMode) {
+            stickyHeader(key = "selection_bar") {
+              BulkSelectionBar(
+                selectedCount = state.selectedThreadIds.size,
+                labels = state.labels.filter { it.type == "user" },
+                onCancel = { onEvent(InboxUiEvent.ClearSelection) },
+                onSelectAll = { onEvent(InboxUiEvent.SelectAllVisible) },
+                onArchive = { onEvent(InboxUiEvent.BulkArchive) },
+                onMarkRead = { onEvent(InboxUiEvent.BulkMarkRead) },
+                onTrash = { onEvent(InboxUiEvent.BulkTrash) },
+                onApplyLabel = { id, name -> onEvent(InboxUiEvent.BulkApplyLabel(id, name)) },
+              )
+            }
+          }
           item(key = "section_header") {
             Text(
               text = sectionTitle,
@@ -419,11 +438,18 @@ fun InboxScreen(
               items = state.threads,
               key = { "${it.accountId}:${it.threadId}" },
             ) { thread ->
+              val isSelected = thread.threadId in state.selectedThreadIds
               SwipeableThreadRow(
                 thread = thread,
+                isSelected = isSelected,
+                selectionMode = state.isSelectionMode,
                 swipeLeft = state.swipeLeft,
                 swipeRight = state.swipeRight,
-                onClick = { onOpenThread(thread.accountId, thread.threadId) },
+                onClick = {
+                  if (state.isSelectionMode) onEvent(InboxUiEvent.ToggleSelectThread(thread.threadId))
+                  else onOpenThread(thread.accountId, thread.threadId)
+                },
+                onLongClick = { onEvent(InboxUiEvent.ToggleSelectThread(thread.threadId)) },
                 onToggleStar = { onEvent(InboxUiEvent.ToggleStar(thread)) },
                 onSwipe = { action -> onEvent(InboxUiEvent.PerformSwipe(thread, action)) },
               )
@@ -515,18 +541,22 @@ private fun PromotionsRow(
   }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 private fun SwipeableThreadRow(
   thread: MailThreadSummary,
+  isSelected: Boolean = false,
+  selectionMode: Boolean = false,
   swipeLeft: SwipeAction,
   swipeRight: SwipeAction,
   onClick: () -> Unit,
+  onLongClick: () -> Unit,
   onToggleStar: () -> Unit,
   onSwipe: (SwipeAction) -> Unit,
 ) {
   val dismissState = rememberSwipeToDismissBoxState(
     confirmValueChange = { value ->
+      if (selectionMode) return@rememberSwipeToDismissBoxState false
       when (value) {
         SwipeToDismissBoxValue.EndToStart -> {
           if (swipeLeft != SwipeAction.NONE) onSwipe(swipeLeft)
@@ -543,6 +573,8 @@ private fun SwipeableThreadRow(
 
   SwipeToDismissBox(
     state = dismissState,
+    enableDismissFromStartToEnd = !selectionMode,
+    enableDismissFromEndToStart = !selectionMode,
     backgroundContent = {
       val direction = dismissState.dismissDirection
       val isRight = direction == SwipeToDismissBoxValue.StartToEnd
@@ -567,16 +599,31 @@ private fun SwipeableThreadRow(
       }
     },
   ) {
+    val rowBg = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f) else MaterialTheme.colorScheme.background
     Row(
       verticalAlignment = Alignment.Top,
       modifier = Modifier
         .fillMaxWidth()
-        .background(MaterialTheme.colorScheme.background)
-        .clickable(onClick = onClick)
+        .background(rowBg)
+        .combinedClickable(onClick = onClick, onLongClick = onLongClick)
         .padding(start = 16.dp, end = 6.dp, top = 12.dp, bottom = 12.dp)
         .testTag("mail_row_${thread.threadId}"),
     ) {
-      SenderAvatar(name = thread.senderName, colorIndex = thread.avatarColorIndex, size = 40.dp)
+      if (isSelected) {
+        Box(
+          contentAlignment = Alignment.Center,
+          modifier = Modifier.size(40.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Filled.CheckCircle,
+            contentDescription = "Đã chọn",
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(32.dp),
+          )
+        }
+      } else {
+        SenderAvatar(name = thread.senderName, colorIndex = thread.avatarColorIndex, size = 40.dp)
+      }
       Spacer(Modifier.width(16.dp))
       Column(modifier = Modifier.weight(1f)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -699,8 +746,11 @@ private fun OutboxListContent(
               maxLines = 1,
               overflow = TextOverflow.Ellipsis,
             )
+            val schedLabel = if (item.scheduledAtMs > System.currentTimeMillis()) {
+              " · Hẹn gửi ${formatMailTimestamp(item.scheduledAtMs)}"
+            } else ""
             Text(
-              text = "${item.status.name}${item.lastError?.let { " · $it" } ?: ""}",
+              text = "${item.status.name}$schedLabel${item.lastError?.let { " · $it" } ?: ""}",
               style = MaterialTheme.typography.labelSmall,
               color = if (item.status.name == "FAILED") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -711,5 +761,78 @@ private fun OutboxListContent(
         }
       }
     }
+  }
+}
+
+@Composable
+private fun BulkSelectionBar(
+  selectedCount: Int,
+  labels: List<MailLabel>,
+  onCancel: () -> Unit,
+  onSelectAll: () -> Unit,
+  onArchive: () -> Unit,
+  onMarkRead: () -> Unit,
+  onTrash: () -> Unit,
+  onApplyLabel: (String, String) -> Unit,
+) {
+  var showLabelPicker by remember { mutableStateOf(false) }
+  Surface(
+    color = MaterialTheme.colorScheme.surfaceContainerHighest,
+    tonalElevation = 4.dp,
+    modifier = Modifier.fillMaxWidth(),
+  ) {
+    Row(
+      verticalAlignment = Alignment.CenterVertically,
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+    ) {
+      IconButton(onClick = onCancel, modifier = Modifier.testTag("bulk_cancel_button")) {
+        Icon(Icons.Filled.Close, contentDescription = "Hủy chọn")
+      }
+      Text(
+        text = "$selectedCount đã chọn",
+        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+        modifier = Modifier.weight(1f),
+      )
+      IconButton(onClick = onSelectAll) {
+        Icon(Icons.Filled.SelectAll, contentDescription = "Chọn tất cả")
+      }
+      IconButton(onClick = onArchive, modifier = Modifier.testTag("bulk_archive_button")) {
+        Icon(Icons.Filled.Archive, contentDescription = "Lưu trữ")
+      }
+      IconButton(onClick = onMarkRead, modifier = Modifier.testTag("bulk_mark_read_button")) {
+        Icon(Icons.Filled.MarkEmailRead, contentDescription = "Đánh dấu đã đọc")
+      }
+      if (labels.isNotEmpty()) {
+        IconButton(onClick = { showLabelPicker = true }) {
+          Icon(Icons.AutoMirrored.Outlined.Label, contentDescription = "Gắn nhãn")
+        }
+      }
+      IconButton(onClick = onTrash, modifier = Modifier.testTag("bulk_trash_button")) {
+        Icon(Icons.Filled.DeleteOutline, contentDescription = "Xóa")
+      }
+    }
+  }
+  if (showLabelPicker) {
+    AlertDialog(
+      onDismissRequest = { showLabelPicker = false },
+      title = { Text("Gắn nhãn hàng loạt") },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+          labels.forEach { label ->
+            TextButton(
+              onClick = {
+                showLabelPicker = false
+                onApplyLabel(label.id, label.name)
+              },
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Text(label.name, modifier = Modifier.fillMaxWidth())
+            }
+          }
+        }
+      },
+      confirmButton = {},
+      dismissButton = { TextButton(onClick = { showLabelPicker = false }) { Text("Đóng") } },
+    )
   }
 }

@@ -29,6 +29,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -48,6 +50,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
@@ -56,13 +59,26 @@ import androidx.lifecycle.viewModelScope
 import com.nexo.mailai.core.common.AppDispatchers
 import com.nexo.mailai.core.common.GUEST_ACCOUNT_ID
 import com.nexo.mailai.core.common.safeId
+import com.nexo.mailai.core.database.EmailTemplateDao
+import com.nexo.mailai.core.database.EmailTemplateEntity
+import com.nexo.mailai.core.database.LocalRuleDao
+import com.nexo.mailai.core.database.LocalRuleEntity
+import com.nexo.mailai.core.database.UsageEventDao
+import com.nexo.mailai.core.database.UsageStatDao
 import com.nexo.mailai.core.database.UserPreferencesDataSource
 import com.nexo.mailai.core.designsystem.AccountAvatar
+import com.nexo.mailai.core.designsystem.AiProviderSelectorRow
+import com.nexo.mailai.core.designsystem.KiloModelBadgesRow
+import com.nexo.mailai.core.designsystem.KiloModelPickerBottomSheet
 import com.nexo.mailai.core.designsystem.MailAiPalette
+import com.nexo.mailai.core.designsystem.formatAiModelLabel
 import com.nexo.mailai.core.model.AiMemoryItem
 import com.nexo.mailai.core.model.AiModelInfo
 import com.nexo.mailai.core.model.AiProviderId
 import com.nexo.mailai.core.model.AppPreferences
+import com.nexo.mailai.core.model.EmailTemplate
+import com.nexo.mailai.core.model.LocalRule
+import com.nexo.mailai.core.model.LocalRuleAction
 import com.nexo.mailai.core.model.MailAccount
 import com.nexo.mailai.core.model.SearchDepth
 import com.nexo.mailai.core.model.SearchKeyCheckResult
@@ -70,6 +86,8 @@ import com.nexo.mailai.core.model.SearchKeyEntry
 import com.nexo.mailai.core.model.SearchKeyPool
 import com.nexo.mailai.core.model.SwipeAction
 import com.nexo.mailai.core.model.ThemeMode
+import com.nexo.mailai.core.model.UsageEventRecord
+import com.nexo.mailai.core.model.UsageStatSnapshot
 import com.nexo.mailai.core.model.WebSearchProviderInfo
 import com.nexo.mailai.feature.assistant.api.AiTextHelper
 import com.nexo.mailai.feature.assistant.api.AssistantRepository
@@ -97,10 +115,16 @@ data class SettingsUiState(
   val activeAccount: MailAccount? = null,
   val memories: List<AiMemoryItem> = emptyList(),
   val kiloModels: List<AiModelInfo> = emptyList(),
+  val isLoadingKiloModels: Boolean = false,
+  val kiloModelsError: String? = null,
   val searchProviders: List<WebSearchProviderInfo> = emptyList(),
   val searchKeyPools: Map<String, SearchKeyPool> = emptyMap(),
   val searchKeyCheck: Pair<String, SearchKeyCheckResult>? = null,
   val isTestingSearchKey: Boolean = false,
+  val templates: List<EmailTemplate> = emptyList(),
+  val rules: List<LocalRule> = emptyList(),
+  val usageStats: UsageStatSnapshot = UsageStatSnapshot(),
+  val usageEvents: List<UsageEventRecord> = emptyList(),
   val notice: String? = null,
 )
 
@@ -115,6 +139,10 @@ class SettingsViewModel @Inject constructor(
   private val assistantRepo: AssistantRepository,
   private val webSearchRepo: WebSearchSettingsRepository,
   private val aiTextHelper: AiTextHelper,
+  private val templateDao: EmailTemplateDao,
+  private val localRuleDao: LocalRuleDao,
+  private val usageStatDao: UsageStatDao,
+  private val usageEventDao: UsageEventDao,
 ) : ViewModel() {
 
   private val _uiState = MutableStateFlow(SettingsUiState())
@@ -125,7 +153,11 @@ class SettingsViewModel @Inject constructor(
       combine(prefsSource.preferences, authRepo.accounts, authRepo.activeAccount) { p, accs, active ->
         Triple(p, accs, active)
       }.collect { (p, accs, active) ->
+        val shouldLoadKilo = p.aiProvider == AiProviderId.KILO_FREE &&
+          _uiState.value.kiloModels.isEmpty() &&
+          !_uiState.value.isLoadingKiloModels
         _uiState.update { it.copy(prefs = p, accounts = accs, activeAccount = active) }
+        if (shouldLoadKilo) loadKiloModels()
       }
     }
     viewModelScope.launch {
@@ -142,7 +174,171 @@ class SettingsViewModel @Inject constructor(
         _uiState.update { it.copy(searchProviders = providers, searchKeyPools = pools) }
       }
     }
+    viewModelScope.launch {
+      authRepo.activeAccount.flatMapLatest { active ->
+        templateDao.observeTemplates(active?.accountId ?: GUEST_ACCOUNT_ID)
+      }.collect { rows ->
+        _uiState.update {
+          it.copy(templates = rows.map { r -> EmailTemplate(r.id, r.accountId, r.name, r.body, r.shortcut, r.updatedAtMs) })
+        }
+      }
+    }
+    viewModelScope.launch {
+      authRepo.activeAccount.flatMapLatest { active ->
+        localRuleDao.observeRules(active?.accountId ?: GUEST_ACCOUNT_ID)
+      }.collect { rows ->
+        _uiState.update {
+          it.copy(
+            rules = rows.map { r ->
+              LocalRule(
+                id = r.id,
+                accountId = r.accountId,
+                name = r.name,
+                fromContains = r.fromContains,
+                subjectContains = r.subjectContains,
+                action = runCatching { LocalRuleAction.valueOf(r.action) }.getOrDefault(LocalRuleAction.MARK_READ),
+                labelId = r.labelId,
+                enabled = r.enabled,
+                createdAtMs = r.createdAtMs,
+              )
+            },
+          )
+        }
+      }
+    }
+    viewModelScope.launch {
+      usageStatDao.observeAll().collect { rows ->
+        val map = rows.associate { it.statKey to it.count }
+        val breakdown = map.filterKeys { it.startsWith("tool:") }.mapKeys { it.key.removePrefix("tool:") }
+        _uiState.update {
+          it.copy(
+            usageStats = UsageStatSnapshot(
+              toolCallsTotal = map["tool_calls_total"] ?: breakdown.values.sum(),
+              webSearchCalls = map["web_search_calls"] ?: 0,
+              webSearchCacheHits = map["web_search_cache_hits"] ?: 0,
+              fallbackSwitches = map["fallback_switches"] ?: 0,
+              toolBreakdown = breakdown,
+            ),
+          )
+        }
+      }
+    }
+    viewModelScope.launch {
+      usageEventDao.observeAll().collect { rows ->
+        _uiState.update { state ->
+          state.copy(
+            usageEvents = rows.map { r ->
+              UsageEventRecord(
+                id = r.id,
+                conversationId = r.conversationId,
+                turnId = r.turnId,
+                providerName = r.providerName,
+                model = r.model,
+                inputTokens = r.inputTokens,
+                outputTokens = r.outputTokens,
+                cachedTokens = r.cachedTokens,
+                cacheWriteTokens = r.cacheWriteTokens,
+                reasoningTokens = r.reasoningTokens,
+                cacheReported = r.cacheReported,
+                createdAtMs = r.createdAtMs,
+              )
+            },
+          )
+        }
+      }
+    }
   }
+
+  fun saveSyncSettings(
+    enabled: Boolean,
+    intervalMinutes: Int,
+    wifiOnly: Boolean,
+    notifyNewMail: Boolean,
+    notifyImportantOnly: Boolean,
+  ) = viewModelScope.launch {
+    prefsSource.setSyncSettings(enabled, intervalMinutes, wifiOnly, notifyNewMail, notifyImportantOnly)
+    _uiState.update { it.copy(notice = "Đã cập nhật cài đặt đồng bộ & thông báo.") }
+  }
+
+  fun saveVipSenders(senders: Set<String>) = viewModelScope.launch {
+    prefsSource.setVipSenders(senders)
+    _uiState.update { it.copy(notice = "Đã lưu danh sách người gửi VIP.") }
+  }
+
+  fun saveAutoFallback(enabled: Boolean) = viewModelScope.launch {
+    prefsSource.setAutoFallbackToKilo(enabled)
+  }
+
+  fun setShowCacheBadge(enabled: Boolean) = viewModelScope.launch {
+    prefsSource.setShowCacheBadge(enabled)
+  }
+
+  fun setDeferTools(enabled: Boolean) = viewModelScope.launch {
+    prefsSource.setDeferTools(enabled)
+  }
+
+  fun setAutoCompactTokens(tokens: Int) = viewModelScope.launch {
+    prefsSource.setAutoCompactTokens(tokens)
+  }
+
+  fun clearUsageStats() = viewModelScope.launch {
+    usageStatDao.clearAll()
+    usageEventDao.clearAll()
+    _uiState.update { it.copy(notice = "Đã đặt lại thống kê sử dụng & cache.") }
+  }
+
+  fun saveAccountSignature(signature: String) = viewModelScope.launch {
+    val accId = _uiState.value.activeAccount?.accountId ?: return@launch
+    prefsSource.setAccountSignature(accId, signature)
+    _uiState.update { it.copy(notice = "Đã lưu chữ ký email.") }
+  }
+
+  fun saveCustomInstructions(aboutMe: String, responseStyle: String) = viewModelScope.launch {
+    prefsSource.setCustomInstructions(aboutMe, responseStyle)
+    _uiState.update { it.copy(notice = "Đã lưu hướng dẫn cá nhân hóa AI.") }
+  }
+
+  fun upsertTemplate(name: String, body: String, shortcut: String) = viewModelScope.launch {
+    templateDao.upsert(
+      EmailTemplateEntity(
+        id = safeId("tpl_${System.nanoTime()}"),
+        accountId = effectiveAccountId(),
+        name = name.trim(),
+        body = body.trim(),
+        shortcut = shortcut.trim(),
+        updatedAtMs = System.currentTimeMillis(),
+      ),
+    )
+    _uiState.update { it.copy(notice = "Đã lưu mẫu email.") }
+  }
+
+  fun deleteTemplate(id: String) = viewModelScope.launch { templateDao.deleteById(id) }
+
+  fun upsertRule(
+    name: String,
+    fromContains: String,
+    subjectContains: String,
+    action: LocalRuleAction,
+    labelId: String?,
+  ) = viewModelScope.launch {
+    localRuleDao.upsert(
+      LocalRuleEntity(
+        id = safeId("rule_${System.nanoTime()}"),
+        accountId = effectiveAccountId(),
+        name = name.trim(),
+        fromContains = fromContains.trim(),
+        subjectContains = subjectContains.trim(),
+        action = action.name,
+        labelId = labelId,
+        enabled = true,
+        createdAtMs = System.currentTimeMillis(),
+      ),
+    )
+    _uiState.update { it.copy(notice = "Đã tạo quy tắc lọc cục bộ.") }
+  }
+
+  fun toggleRule(id: String, enabled: Boolean) = viewModelScope.launch { localRuleDao.setEnabled(id, enabled) }
+  fun deleteRule(id: String) = viewModelScope.launch { localRuleDao.deleteById(id) }
 
   fun setTheme(mode: ThemeMode) = viewModelScope.launch { prefsSource.updateTheme(mode) }
   fun setProvider(provider: AiProviderId, kiloConsent: Boolean? = null) = viewModelScope.launch {
@@ -321,9 +517,15 @@ class SettingsViewModel @Inject constructor(
     authRepo.removeAccount(accountId)
   }
 
-  fun loadKiloModels() = viewModelScope.launch {
-    aiTextHelper.fetchKiloFreeModels().onSuccess { models ->
-      _uiState.update { it.copy(kiloModels = models) }
+  fun loadKiloModels() {
+    if (_uiState.value.isLoadingKiloModels) return
+    viewModelScope.launch {
+      _uiState.update { it.copy(isLoadingKiloModels = true, kiloModelsError = null) }
+      aiTextHelper.fetchKiloFreeModels().onSuccess { models ->
+        _uiState.update { it.copy(kiloModels = models, isLoadingKiloModels = false, kiloModelsError = null) }
+      }.onFailure { err ->
+        _uiState.update { it.copy(isLoadingKiloModels = false, kiloModelsError = err.message) }
+      }
     }
   }
 }
@@ -411,54 +613,71 @@ fun SettingsScreen(
         }
       }
 
-      // AI Provider section (Hướng 2)
-      SettingsSectionCard("Trợ lý AI (Hướng 2)") {
-        AiProviderId.entries.forEach { provider ->
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-              .fillMaxWidth()
-              .clickable {
-                if (provider == AiProviderId.KILO_FREE && !state.prefs.kiloEnabledWithConsent) {
-                  showKiloPrivacyDialog = true
-                } else {
-                  viewModel.setProvider(provider)
-                }
-              }
-              .padding(vertical = 6.dp),
+      // AI Provider section (synced with Chat)
+      SettingsSectionCard("Trợ lý AI") {
+        AiProviderSelectorRow(
+          activeProvider = state.prefs.aiProvider,
+          onSelectProvider = { provider ->
+            if (provider == AiProviderId.KILO_FREE && !state.prefs.kiloEnabledWithConsent) {
+              showKiloPrivacyDialog = true
+            } else {
+              viewModel.setProvider(provider)
+            }
+          },
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+          text = if (state.prefs.aiProvider == AiProviderId.GEMINI) {
+            "Mặc định · Bảo mật qua App Check · Không cần API key"
+          } else {
+            "Dự phòng miễn phí · Đồng bộ trực tiếp với màn hình Chat"
+          },
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (state.prefs.aiProvider == AiProviderId.KILO_FREE) {
+          var showKiloSheet by remember { mutableStateOf(false) }
+          val activeModelInfo = state.kiloModels.firstOrNull { it.id == state.prefs.kiloModelId }
+          val activeKiloLabel = formatAiModelLabel(
+            provider = AiProviderId.KILO_FREE,
+            kiloModelId = state.prefs.kiloModelId,
+            kiloModels = state.kiloModels,
+            maxLength = 40,
+          )
+          HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
+          Text(
+            text = if (state.kiloModels.isNotEmpty()) "Model Kilo Free (${state.kiloModels.size} model)" else "Model Kilo Free",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          Spacer(Modifier.height(6.dp))
+          OutlinedButton(
+            onClick = {
+              showKiloSheet = true
+              if (state.kiloModels.isEmpty() && !state.isLoadingKiloModels) viewModel.loadKiloModels()
+            },
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth(),
           ) {
-            RadioButton(
-              selected = state.prefs.aiProvider == provider,
-              onClick = {
-                if (provider == AiProviderId.KILO_FREE && !state.prefs.kiloEnabledWithConsent) {
-                  showKiloPrivacyDialog = true
-                } else {
-                  viewModel.setProvider(provider)
-                }
-              },
-            )
-            Column(modifier = Modifier.weight(1f)) {
-              Text(provider.displayName, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium))
-              Text(
-                if (provider == AiProviderId.GEMINI) "Mặc định · Bảo mật qua App Check · Không cần API key"
-                else "Dự phòng miễn phí · Cảnh báo quyền riêng tư trước khi bật",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+              Text(activeKiloLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+              if (activeModelInfo != null) {
+                KiloModelBadgesRow(activeModelInfo)
+              } else if (state.isLoadingKiloModels) {
+                Text("Đang tải danh sách model…", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+              }
             }
           }
-        }
-        if (state.prefs.aiProvider == AiProviderId.KILO_FREE && state.kiloModels.isNotEmpty()) {
-          HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), color = MaterialTheme.colorScheme.outlineVariant)
-          Text("Model Kilo Free hỗ trợ Tool Calling:", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-          state.kiloModels.take(6).forEach { model ->
-            Row(
-              verticalAlignment = Alignment.CenterVertically,
-              modifier = Modifier.fillMaxWidth().clickable { viewModel.setKiloModel(model.id) }.padding(vertical = 4.dp),
-            ) {
-              RadioButton(selected = state.prefs.kiloModelId == model.id, onClick = { viewModel.setKiloModel(model.id) })
-              Text(model.displayName, style = MaterialTheme.typography.bodySmall)
-            }
+          if (showKiloSheet) {
+            KiloModelPickerBottomSheet(
+              kiloModels = state.kiloModels,
+              selectedModelId = state.prefs.kiloModelId,
+              isLoading = state.isLoadingKiloModels,
+              errorMessage = state.kiloModelsError,
+              onRefresh = { viewModel.loadKiloModels() },
+              onSelectModel = { viewModel.setKiloModel(it) },
+              onDismiss = { showKiloSheet = false },
+            )
           }
         }
       }
@@ -519,6 +738,30 @@ fun SettingsScreen(
           }
         }
       }
+
+      MailAndRulesSettingsCards(
+        prefs = state.prefs,
+        activeAccountEmail = state.activeAccount?.email,
+        templates = state.templates,
+        rules = state.rules,
+        usageStats = state.usageStats,
+        usageEvents = state.usageEvents,
+        accountSignature = state.activeAccount?.accountId?.let { state.prefs.accountSignatures[it] }.orEmpty(),
+        onSaveSyncSettings = viewModel::saveSyncSettings,
+        onSaveVipSenders = viewModel::saveVipSenders,
+        onSaveAutoFallback = viewModel::saveAutoFallback,
+        onSaveShowCacheBadge = viewModel::setShowCacheBadge,
+        onSaveDeferTools = viewModel::setDeferTools,
+        onSaveAutoCompactTokens = viewModel::setAutoCompactTokens,
+        onClearUsageStats = viewModel::clearUsageStats,
+        onSaveSignature = viewModel::saveAccountSignature,
+        onSaveCustomInstructions = viewModel::saveCustomInstructions,
+        onUpsertTemplate = viewModel::upsertTemplate,
+        onDeleteTemplate = viewModel::deleteTemplate,
+        onUpsertRule = viewModel::upsertRule,
+        onToggleRule = viewModel::toggleRule,
+        onDeleteRule = viewModel::deleteRule,
+      )
 
       // About shortcut
       Surface(

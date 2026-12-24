@@ -24,13 +24,13 @@ internal object AssistantExtraTools {
     add(
       ToolSchema(
         name = "search_chats",
-        description = "Tìm kiếm trong các cuộc trò chuyện AI trước đây của cùng tài khoản Gmail này.",
+        description = "Search prior chats for this account.",
         tier = ActionTier.READ_ONLY,
         parametersJson = buildJsonObject {
           put("type", "object")
           put("properties", buildJsonObject {
-            put("query", buildJsonObject { put("type", "string"); put("description", "Từ khóa cần tìm (ít nhất 2 ký tự).") })
-            put("limit", buildJsonObject { put("type", "integer"); put("description", "Số hội thoại tối đa (mặc định 5, tối đa 8).") })
+            put("query", buildJsonObject { put("type", "string"); put("description", "Keywords (min 2 chars).") })
+            put("limit", buildJsonObject { put("type", "integer"); put("description", "Max chats (default 5, max 8).") })
           })
           put("required", buildJsonArray { add(JsonPrimitive("query")) })
         },
@@ -39,12 +39,12 @@ internal object AssistantExtraTools {
     add(
       ToolSchema(
         name = "recent_chats",
-        description = "Liệt kê các cuộc trò chuyện AI gần đây của cùng tài khoản.",
+        description = "List recent chats for this account.",
         tier = ActionTier.READ_ONLY,
         parametersJson = buildJsonObject {
           put("type", "object")
           put("properties", buildJsonObject {
-            put("limit", buildJsonObject { put("type", "integer"); put("description", "Số lượng tối đa (mặc định 8).") })
+            put("limit", buildJsonObject { put("type", "integer"); put("description", "Max (default 8).") })
           })
         },
       ),
@@ -52,14 +52,14 @@ internal object AssistantExtraTools {
     add(
       ToolSchema(
         name = "read_chat_snippet",
-        description = "Đọc một đoạn tin nhắn nhỏ quanh kết quả tìm kiếm trong hội thoại cũ.",
+        description = "Read messages around a prior chat match.",
         tier = ActionTier.READ_ONLY,
         parametersJson = buildJsonObject {
           put("type", "object")
           put("properties", buildJsonObject {
-            put("conversationId", buildJsonObject { put("type", "string"); put("description", "Mã cuộc trò chuyện.") })
-            put("messageId", buildJsonObject { put("type", "string"); put("description", "Mã tin nhắn neo (tùy chọn).") })
-            put("around", buildJsonObject { put("type", "integer"); put("description", "Số tin nhắn trước/sau (0..3, mặc định 1).") })
+            put("conversationId", buildJsonObject { put("type", "string") })
+            put("messageId", buildJsonObject { put("type", "string") })
+            put("around", buildJsonObject { put("type", "integer"); put("description", "Neighbors (0..3, default 1).") })
           })
           put("required", buildJsonArray { add(JsonPrimitive("conversationId")) })
         },
@@ -68,7 +68,7 @@ internal object AssistantExtraTools {
     add(
       ToolSchema(
         name = "todo_write",
-        description = "Tạo hoặc cập nhật danh sách các bước công việc hiện tại (hiển thị thành pill tiến độ cho người dùng).",
+        description = "Update task checklist pill.",
         tier = ActionTier.LIGHT_WRITE,
         isReadOnly = false,
         parametersJson = buildJsonObject {
@@ -76,7 +76,7 @@ internal object AssistantExtraTools {
           put("properties", buildJsonObject {
             put("todos", buildJsonObject {
               put("type", "string")
-              put("description", "Chuỗi JSON array dạng [{\"content\":\"...\",\"status\":\"pending|in_progress|completed\"}].")
+              put("description", "JSON array [{\"content\":\"...\",\"status\":\"pending|in_progress|completed\"}].")
             })
           })
           put("required", buildJsonArray { add(JsonPrimitive("todos")) })
@@ -86,17 +86,17 @@ internal object AssistantExtraTools {
     add(
       ToolSchema(
         name = "reminder_set",
-        description = "Đặt lời nhắc thông báo cục bộ từ nội dung email (luôn yêu cầu người dùng xác nhận trên thẻ phê duyệt).",
+        description = "Schedule local notification reminder (approval required).",
         tier = ActionTier.SENSITIVE,
         isReadOnly = false,
         parametersJson = buildJsonObject {
           put("type", "object")
           put("properties", buildJsonObject {
-            put("text", buildJsonObject { put("type", "string"); put("description", "Nội dung lời nhắc hiển thị trên thông báo.") })
-            put("in_minutes", buildJsonObject { put("type", "integer"); put("description", "Số phút tính từ hiện tại (dùng thay time/day cho hẹn nhanh).") })
-            put("time", buildJsonObject { put("type", "string"); put("description", "Giờ địa phương HH:MM (24h), ví dụ 09:00.") })
-            put("day", buildJsonObject { put("type", "string"); put("description", "today, tomorrow, tên thứ hoặc YYYY-MM-DD.") })
-            put("repeat", buildJsonObject { put("type", "string"); put("description", "none, daily, hoặc weekly.") })
+            put("text", buildJsonObject { put("type", "string") })
+            put("in_minutes", buildJsonObject { put("type", "integer"); put("description", "Minutes from now.") })
+            put("time", buildJsonObject { put("type", "string"); put("description", "HH:MM (24h).") })
+            put("day", buildJsonObject { put("type", "string"); put("description", "today, tomorrow, weekday, YYYY-MM-DD.") })
+            put("repeat", buildJsonObject { put("type", "string"); put("description", "none|daily|weekly.") })
           })
           put("required", buildJsonArray { add(JsonPrimitive("text")) })
         },
@@ -105,7 +105,7 @@ internal object AssistantExtraTools {
     add(
       ToolSchema(
         name = "reminder_list",
-        description = "Liệt kê các lời nhắc đang hoạt động và thời gian hiện tại của thiết bị.",
+        description = "List active reminders and device time.",
         tier = ActionTier.READ_ONLY,
         parametersJson = buildJsonObject {
           put("type", "object")
@@ -116,13 +116,13 @@ internal object AssistantExtraTools {
     add(
       ToolSchema(
         name = "reminder_cancel",
-        description = "Hủy một lời nhắc theo id lấy từ reminder_list.",
+        description = "Cancel reminder by id.",
         tier = ActionTier.LIGHT_WRITE,
         isReadOnly = false,
         parametersJson = buildJsonObject {
           put("type", "object")
           put("properties", buildJsonObject {
-            put("id", buildJsonObject { put("type", "string"); put("description", "Mã lời nhắc.") })
+            put("id", buildJsonObject { put("type", "string") })
           })
           put("required", buildJsonArray { add(JsonPrimitive("id")) })
         },
@@ -132,7 +132,7 @@ internal object AssistantExtraTools {
       add(
         ToolSchema(
           name = "consolidate_memories",
-          description = "Gom nhóm các ghi nhớ cùng thư mục thành bản tóm tắt gọn (vẫn giữ bản gốc ở trạng thái tắt để hoàn tác).",
+          description = "Merge folder memories into digests (originals disabled).",
           tier = ActionTier.LIGHT_WRITE,
           isReadOnly = false,
           parametersJson = buildJsonObject {
@@ -321,12 +321,20 @@ internal object AssistantExtraTools {
     val timeLabel = ReminderTime.describe(triggerMs, repeat)
 
     if (!approved) {
+      val conflicts = MailSafetyGuards.findConflictingReminders(triggerMs, repo.getActiveReminders(accountId))
+      val conflictNote = MailSafetyGuards.formatConflictNote(conflicts).let {
+        if (it.isNotBlank()) "\n⚠ $it" else ""
+      }
       val permNote = if (!scheduler.hasNotificationPermission()) {
         "\n(Lưu ý: cần cấp quyền thông báo để nhận lời nhắc đúng giờ.)"
       } else ""
       return ToolExecutionResult(
-        outputForModel = "Chưa lưu lời nhắc. Đang chờ người dùng xác nhận trên thẻ phê duyệt.",
-        previewForUi = "Chờ duyệt nhắc lúc $timeLabel",
+        outputForModel = if (conflicts.isNotEmpty()) {
+          "Chưa lưu lời nhắc (phát hiện trùng giờ: ${MailSafetyGuards.formatConflictNote(conflicts)}). Đang chờ người dùng xác nhận trên thẻ phê duyệt."
+        } else {
+          "Chưa lưu lời nhắc. Đang chờ người dùng xác nhận trên thẻ phê duyệt."
+        },
+        previewForUi = if (conflicts.isNotEmpty()) "Chờ duyệt (trùng giờ)" else "Chờ duyệt nhắc lúc $timeLabel",
         pendingAction = PendingAction(
           id = safeId("pa_${call.id}"),
           conversationId = conversationId,
@@ -334,7 +342,7 @@ internal object AssistantExtraTools {
           toolName = call.name,
           tier = ActionTier.SENSITIVE,
           title = "Xác nhận đặt lời nhắc",
-          summary = "Thời gian: $timeLabel\nNội dung: $text$permNote",
+          summary = "Thời gian: $timeLabel\nNội dung: $text$conflictNote$permNote",
           payloadJson = call.argumentsJson,
           affectedCount = 1,
           createdAtMs = System.currentTimeMillis(),

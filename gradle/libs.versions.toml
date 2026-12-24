@@ -44,6 +44,7 @@ hilt = "2.61"
 hiltNavigationCompose = "1.2.0"
 kotlinxSerializationJson = "1.8.1"
 playServicesAuth = "21.3.0"
+workManager = "2.10.1"
 
 
 [libraries]
@@ -104,6 +105,7 @@ hilt-android = { group = "com.google.dagger", name = "hilt-android", version.ref
 hilt-compiler = { group = "com.google.dagger", name = "hilt-compiler", version.ref = "hilt" }
 hilt-core = { group = "com.google.dagger", name = "hilt-core", version.ref = "hilt" }
 androidx-hilt-navigation-compose = { group = "androidx.hilt", name = "hilt-navigation-compose", version.ref = "hiltNavigationCompose" }
+androidx-work-runtime-ktx = { group = "androidx.work", name = "work-runtime-ktx", version.ref = "workManager" }
 
 
 [plugins]

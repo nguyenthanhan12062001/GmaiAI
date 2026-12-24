@@ -79,6 +79,21 @@ data class ChatConversation(
   val compactSummary: String? = null,
   val taskStatus: String = "idle",
   val taskPauseReason: String? = null,
+  val folder: String? = null,
+  val tags: List<String> = emptyList(),
+  val parentConversationId: String? = null,
+  val forkedFromMessageId: String? = null,
+  val isIncognito: Boolean = false,
+)
+
+@Serializable
+data class ChatFolder(
+  val id: String,
+  val accountId: String,
+  val name: String,
+  val colorHex: String = "#7B8CFF",
+  val iconKey: String = "folder",
+  val createdAtMs: Long = 0L,
 )
 
 @Serializable
@@ -212,7 +227,44 @@ data class ChatMessage(
   val durationMs: Long = 0L,
   val waitedMs: Long = 0L,
   val isSystemNotice: Boolean = false,
+  val isPinned: Boolean = false,
+  val feedback: String? = null, // "up" | "down" | null
+  val promptTokens: Int = 0,
+  val completionTokens: Int = 0,
+  val cachedInputTokens: Int = 0,
+  val cacheWriteTokens: Int = 0,
+  val cacheReported: Boolean = false,
+  val reasoningContent: String? = null,
+  val contextSummary: String? = null,
 )
+
+@Serializable
+data class UsageEventRecord(
+  val id: Long = 0L,
+  val conversationId: String,
+  val turnId: String,
+  val providerName: String,
+  val model: String,
+  val inputTokens: Long,
+  val outputTokens: Long,
+  val cachedTokens: Long = 0L,
+  val cacheWriteTokens: Long = 0L,
+  val reasoningTokens: Long? = null,
+  val cacheReported: Boolean = false,
+  val createdAtMs: Long,
+)
+
+@Serializable
+data class UsageStatSnapshot(
+  val toolCallsTotal: Int = 0,
+  val webSearchCalls: Int = 0,
+  val webSearchCacheHits: Int = 0,
+  val fallbackSwitches: Int = 0,
+  val toolBreakdown: Map<String, Int> = emptyMap(),
+) {
+  val cacheHitRatePercent: Int
+    get() = if (webSearchCalls <= 0) 0 else ((webSearchCacheHits * 100f) / webSearchCalls).toInt().coerceIn(0, 100)
+}
 
 @Serializable
 enum class SearchDepth(
@@ -339,4 +391,23 @@ data class AppPreferences(
   val showTodoPill: Boolean = true,
   val searchDepth: SearchDepth = SearchDepth.STANDARD,
   val disabledSearchProviders: Set<String> = emptySet(),
+  // 1.1 Background sync & new email notifications
+  val syncEnabled: Boolean = false,
+  val syncIntervalMinutes: Int = 60,
+  val syncWifiOnly: Boolean = false,
+  val notifyNewMail: Boolean = true,
+  val notifyImportantOnly: Boolean = false,
+  val vipSenders: Set<String> = emptySet(),
+  // 2.7 Auto-fallback
+  val autoFallbackToKilo: Boolean = true,
+  // 4.8 & 5.5 Per-account email signatures
+  val accountSignatures: Map<String, String> = emptyMap(),
+  // 7.7 Global Custom Instructions
+  val customAboutMe: String = "",
+  val customResponseStyle: String = "",
+  // Prompt cache UI badge toggle
+  val showCacheBadge: Boolean = true,
+  // Token optimization settings
+  val deferTools: Boolean = true,
+  val autoCompactTokens: Int = 0,
 )

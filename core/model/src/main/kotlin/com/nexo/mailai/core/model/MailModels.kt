@@ -87,6 +87,10 @@ data class MailMessage(
   val attachments: List<MailAttachment> = emptyList(),
   val isUnread: Boolean = false,
   val isStarred: Boolean = false,
+  val unsubscribeUrl: String? = null,
+  val unsubscribeMailto: String? = null,
+  val unsubscribePostOneClick: Boolean = false,
+  val replyToEmail: String? = null,
 )
 
 @Serializable
@@ -100,6 +104,9 @@ data class ThreadDetail(
   val isImportant: Boolean = false,
   val cachedAiSummary: String? = null,
   val cachedAiSummaryAtMs: Long = 0L,
+  val unsubscribeUrl: String? = null,
+  val unsubscribeMailto: String? = null,
+  val unsubscribePostOneClick: Boolean = false,
 )
 
 @Serializable
@@ -121,6 +128,8 @@ data class OutboxItem(
   val lastError: String? = null,
   val createdAtMs: Long = 0L,
   val retryCount: Int = 0,
+  val htmlBody: String? = null,
+  val scheduledAtMs: Long = 0L,
 )
 
 @Serializable
@@ -132,9 +141,41 @@ data class ComposeDraft(
   val bcc: String = "",
   val subject: String = "",
   val body: String = "",
+  val htmlBody: String? = null,
   val replyToThreadId: String? = null,
   val inReplyToHeader: String? = null,
   val attachmentUris: List<String> = emptyList(),
+)
+
+@Serializable
+data class EmailTemplate(
+  val id: String,
+  val accountId: String,
+  val name: String,
+  val body: String,
+  val shortcut: String = "",
+  val updatedAtMs: Long = 0L,
+)
+
+@Serializable
+enum class LocalRuleAction(val labelVi: String) {
+  MARK_READ("Đánh dấu đã đọc"),
+  STAR("Gắn dấu sao"),
+  ARCHIVE("Lưu trữ"),
+  APPLY_LABEL("Gắn nhãn"),
+}
+
+@Serializable
+data class LocalRule(
+  val id: String,
+  val accountId: String,
+  val name: String,
+  val fromContains: String = "",
+  val subjectContains: String = "",
+  val action: LocalRuleAction = LocalRuleAction.MARK_READ,
+  val labelId: String? = null,
+  val enabled: Boolean = true,
+  val createdAtMs: Long = 0L,
 )
 
 @Serializable

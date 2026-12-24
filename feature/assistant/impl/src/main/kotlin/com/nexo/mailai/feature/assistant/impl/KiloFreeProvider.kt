@@ -63,14 +63,55 @@ internal class KiloChunkParser {
     val events = mutableListOf<StreamEvent>()
 
     obj["usage"]?.jsonObjectOrAbsent()?.let { u ->
-      lastUsage = LlmUsage(
-        inputTokens = u["prompt_tokens"]?.primitiveOrAbsent()?.intOrNull ?: 0,
-        outputTokens = u["completion_tokens"]?.primitiveOrAbsent()?.intOrNull ?: 0,
-      )
+      val input = u["prompt_tokens"]?.primitiveOrAbsent()?.intOrNull
+        ?: u["input_tokens"]?.primitiveOrAbsent()?.intOrNull
+      val output = u["completion_tokens"]?.primitiveOrAbsent()?.intOrNull
+        ?: u["output_tokens"]?.primitiveOrAbsent()?.intOrNull
+      val promptDetails = u["prompt_tokens_details"]?.jsonObjectOrAbsent()
+        ?: u["input_tokens_details"]?.jsonObjectOrAbsent()
+      val cached = promptDetails?.get("cached_tokens")?.primitiveOrAbsent()?.intOrNull
+        ?: promptDetails?.get("cache_read_input_tokens")?.primitiveOrAbsent()?.intOrNull
+        ?: promptDetails?.get("cache_read_tokens")?.primitiveOrAbsent()?.intOrNull
+        ?: promptDetails?.get("cached_prompt_tokens")?.primitiveOrAbsent()?.intOrNull
+        ?: promptDetails?.get("cached_tokens_count")?.primitiveOrAbsent()?.intOrNull
+        ?: promptDetails?.get("prompt_cache_hit_tokens")?.primitiveOrAbsent()?.intOrNull
+        ?: u["prompt_cache_hit_tokens"]?.primitiveOrAbsent()?.intOrNull
+        ?: u["cache_read_input_tokens"]?.primitiveOrAbsent()?.intOrNull
+        ?: u["cache_read_tokens"]?.primitiveOrAbsent()?.intOrNull
+        ?: u["cached_tokens"]?.primitiveOrAbsent()?.intOrNull
+        ?: u["cached_prompt_tokens"]?.primitiveOrAbsent()?.intOrNull
+        ?: u["prompt_cached_tokens"]?.primitiveOrAbsent()?.intOrNull
+        ?: u["cache_hit_tokens"]?.primitiveOrAbsent()?.intOrNull
+        ?: u["cachedContentTokenCount"]?.primitiveOrAbsent()?.intOrNull
+      val cacheWrite = promptDetails?.get("cache_creation_input_tokens")?.primitiveOrAbsent()?.intOrNull
+        ?: promptDetails?.get("cache_write_tokens")?.primitiveOrAbsent()?.intOrNull
+        ?: promptDetails?.get("cache_creation_tokens")?.primitiveOrAbsent()?.intOrNull
+        ?: u["cache_creation_input_tokens"]?.primitiveOrAbsent()?.intOrNull
+        ?: u["cache_write_tokens"]?.primitiveOrAbsent()?.intOrNull
+        ?: u["prompt_cache_write_tokens"]?.primitiveOrAbsent()?.intOrNull
+        ?: u["cache_creation_tokens"]?.primitiveOrAbsent()?.intOrNull
+        ?: 0
+      val reasoning = (u["completion_tokens_details"] ?: u["output_tokens_details"])
+        ?.jsonObjectOrAbsent()?.get("reasoning_tokens")?.primitiveOrAbsent()?.intOrNull
+      if (input != null || output != null) {
+        lastUsage = LlmUsage(
+          inputTokens = input ?: 0,
+          outputTokens = output ?: 0,
+          cachedInputTokens = cached ?: 0,
+          cacheWriteTokens = cacheWrite,
+          cacheReported = cached != null,
+          reasoningTokens = reasoning,
+        )
+      }
     }
 
     val choice = obj["choices"]?.jsonArrayOrAbsent()?.firstOrNull().jsonObjectOrAbsent() ?: return events
     val delta = choice["delta"]?.jsonObjectOrAbsent()
+
+    val reasoningEl = delta?.get("reasoning_content") ?: delta?.get("reasoning")
+    if (reasoningEl is JsonPrimitive && reasoningEl.isString && reasoningEl.content.isNotEmpty()) {
+      events += StreamEvent.ReasoningDelta(reasoningEl.content)
+    }
 
     delta?.get("content")?.let { content ->
       when {
@@ -190,22 +231,30 @@ class KiloFreeProvider @Inject constructor(
           val completionPrice = pricing?.get("completion")?.primitiveOrAbsent()?.contentOrNull?.toDoubleOrNull()
             ?: pricing?.get("completion")?.primitiveOrAbsent()?.doubleOrNull
             ?: -1.0
-          val isFree = promptPrice == 0.0 && completionPrice == 0.0
+          val isFree = (promptPrice == 0.0 && completionPrice == 0.0) ||
+            id.endsWith(":free", ignoreCase = true) ||
+            id.contains("/free", ignoreCase = true) ||
+            id == KILO_DEFAULT_MODEL
+          if (!isFree) return@mapNotNull null
           val supportedParams = obj["supported_parameters"]?.jsonArrayOrAbsent()
             ?.mapNotNull { it.primitiveOrAbsent()?.contentOrNull }
             .orEmpty()
           val supportsTools = "tools" in supportedParams || id == KILO_DEFAULT_MODEL
-          if (!isFree || !supportsTools) return@mapNotNull null
           AiModelInfo(
             id = id,
             displayName = obj["name"]?.primitiveOrAbsent()?.contentOrNull ?: id,
             provider = AiProviderId.KILO_FREE,
-            supportsTools = true,
+            supportsTools = supportsTools,
             isFree = true,
             contextWindow = obj["context_length"]?.primitiveOrAbsent()?.intOrNull,
             description = obj["description"]?.primitiveOrAbsent()?.contentOrNull.orEmpty().take(120),
           )
-        }
+        }.sortedWith(
+          compareByDescending<AiModelInfo> { it.id == KILO_DEFAULT_MODEL }
+            .thenByDescending { it.supportsTools }
+            .thenByDescending { it.id.contains("nemotron", ignoreCase = true) || it.id.contains("nvidia", ignoreCase = true) }
+            .thenBy { it.displayName.lowercase() },
+        )
         val withDefault = if (parsed.any { it.id == KILO_DEFAULT_MODEL }) {
           parsed
         } else {
@@ -216,7 +265,7 @@ class KiloFreeProvider @Inject constructor(
               provider = AiProviderId.KILO_FREE,
               supportsTools = true,
               isFree = true,
-              description = "Tự động chọn model miễn phí hỗ trợ tool calling",
+              description = "Auto-router chọn model miễn phí hỗ trợ tool calling",
             ),
           ) + parsed
         }
@@ -287,6 +336,12 @@ class KiloFreeProvider @Inject constructor(
     put("stream", true)
     put("stream_options", buildJsonObject { put("include_usage", true) })
     put("max_tokens", request.maxOutputTokens)
+    // Sticky cache routing hints gated by PromptCachePolicy so gateways that reject unknown fields never 400.
+    if (request.cacheKey != null && PromptCachePolicy.supportsKey(KILO_BASE_URL)) {
+      val cleanKey = request.cacheKey.take(64)
+      put("prompt_cache_key", cleanKey)
+      put("user", "pc_$cleanKey")
+    }
 
     val normalized = CompatHistory.normalize(request.messages)
     val systemNotes = normalized
@@ -301,6 +356,11 @@ class KiloFreeProvider @Inject constructor(
         append(systemNotes.joinToString("\n\n"))
       }
     }
+    val history = ToolOutputPruner.pruneForHistory(
+      normalized.filter { it.role != LlmRole.SYSTEM },
+      keepRecentToolGroups = 2,
+      maxOldChars = 400,
+    )
 
     put(
       "messages",
@@ -311,7 +371,7 @@ class KiloFreeProvider @Inject constructor(
             put("content", fullSystemPrompt)
           })
         }
-        normalized.filter { it.role != LlmRole.SYSTEM }.forEach { msg ->
+        history.forEach { msg ->
           when (msg.role) {
             LlmRole.SYSTEM -> Unit
             LlmRole.USER -> add(buildJsonObject {

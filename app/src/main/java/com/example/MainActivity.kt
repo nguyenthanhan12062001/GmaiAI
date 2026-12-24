@@ -14,10 +14,12 @@ import dagger.hilt.android.AndroidEntryPoint
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
   private var pendingConversationId by mutableStateOf<String?>(null)
+  private var pendingOpenTab by mutableStateOf<String?>(null)
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     pendingConversationId = intent?.getStringExtra(ReminderScheduler.EXTRA_CONVERSATION_ID)
+    pendingOpenTab = intent?.getStringExtra(MailAiWidgetProvider.EXTRA_OPEN_TAB)
 
     // Configure App Check with launch intent before any UI, ViewModel, or Firebase call.
     configureAppCheck(this, intent)
@@ -27,6 +29,8 @@ class MainActivity : ComponentActivity() {
       MailAiApp(
         pendingConversationId = pendingConversationId,
         onConsumePendingConversation = { pendingConversationId = null },
+        pendingOpenTab = pendingOpenTab,
+        onConsumePendingOpenTab = { pendingOpenTab = null },
       )
     }
   }
@@ -36,6 +40,9 @@ class MainActivity : ComponentActivity() {
     setIntent(intent)
     intent.getStringExtra(ReminderScheduler.EXTRA_CONVERSATION_ID)?.let { cid ->
       pendingConversationId = cid
+    }
+    intent.getStringExtra(MailAiWidgetProvider.EXTRA_OPEN_TAB)?.let { tab ->
+      pendingOpenTab = tab
     }
   }
 }

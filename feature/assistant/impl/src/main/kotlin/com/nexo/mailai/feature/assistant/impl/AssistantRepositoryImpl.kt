@@ -7,15 +7,21 @@ import com.nexo.mailai.core.common.safeId
 import com.nexo.mailai.core.database.AiMemoryEntity
 import com.nexo.mailai.core.database.ChatConversationEntity
 import com.nexo.mailai.core.database.ChatDao
+import com.nexo.mailai.core.database.ChatFolderDao
+import com.nexo.mailai.core.database.ChatFolderEntity
 import com.nexo.mailai.core.database.ChatMessageEntity
 import com.nexo.mailai.core.database.QueuedMessageEntity
 import com.nexo.mailai.core.database.ReminderDao
 import com.nexo.mailai.core.database.ReminderEntity
+import com.nexo.mailai.core.database.UsageEventDao
+import com.nexo.mailai.core.database.UsageEventEntity
+import com.nexo.mailai.core.database.UsageStatDao
 import com.nexo.mailai.core.model.AgentStep
 import com.nexo.mailai.core.model.AiArtifact
 import com.nexo.mailai.core.model.AiMemoryItem
 import com.nexo.mailai.core.model.AiProviderId
 import com.nexo.mailai.core.model.ChatConversation
+import com.nexo.mailai.core.model.ChatFolder
 import com.nexo.mailai.core.model.ChatHistoryMatch
 import com.nexo.mailai.core.model.ChatMemoryReceipt
 import com.nexo.mailai.core.model.ChatMessage
@@ -25,6 +31,7 @@ import com.nexo.mailai.core.model.PendingAction
 import com.nexo.mailai.core.model.QueuedUserMessage
 import com.nexo.mailai.core.model.ReminderItem
 import com.nexo.mailai.core.model.ReminderRepeat
+import com.nexo.mailai.core.model.UsageEventRecord
 import com.nexo.mailai.core.model.WebSourceReceipt
 import com.nexo.mailai.feature.assistant.api.AiTextHelper
 import com.nexo.mailai.feature.assistant.api.AssistantRepository
@@ -51,13 +58,16 @@ data class MemoryToolSaveResult(
 @Singleton
 class AssistantRepositoryImpl @Inject constructor(
   private val chatDao: ChatDao,
+  private val chatFolderDao: ChatFolderDao,
   private val reminderDao: ReminderDao,
+  private val usageStatDao: UsageStatDao,
+  private val usageEventDao: UsageEventDao,
   private val json: Json,
   private val dispatchers: AppDispatchers,
 ) : AssistantRepository {
 
   override fun observeConversations(accountId: String): Flow<List<ChatConversation>> =
-    chatDao.observeConversations(accountId).map { list -> list.map { it.toDomain() } }
+    chatDao.observeConversations(accountId).map { list -> list.map { it.toDomain(json) } }
 
   override fun observeMessages(conversationId: String): Flow<List<ChatMessage>> =
     chatDao.observeMessages(conversationId).map { list -> list.map { it.toDomain(json) } }
@@ -71,11 +81,11 @@ class AssistantRepositoryImpl @Inject constructor(
     }
 
   suspend fun getConversation(id: String): ChatConversation? = withContext(dispatchers.io) {
-    chatDao.getConversation(id)?.toDomain()
+    chatDao.getConversation(id)?.toDomain(json)
   }
 
   suspend fun upsertConversation(conv: ChatConversation) = withContext(dispatchers.io) {
-    chatDao.upsertConversation(conv.toEntity())
+    chatDao.upsertConversation(conv.toEntity(json))
   }
 
   suspend fun renameConversation(id: String, title: String) = withContext(dispatchers.io) {
@@ -85,6 +95,89 @@ class AssistantRepositoryImpl @Inject constructor(
   suspend fun setPinned(id: String, pinned: Boolean) = withContext(dispatchers.io) {
     chatDao.setPinned(id, pinned)
   }
+
+  suspend fun updateConversationFolder(id: String, folder: String?) = withContext(dispatchers.io) {
+    chatDao.updateConversationFolder(id, folder?.trim()?.takeIf { it.isNotEmpty() }, System.currentTimeMillis())
+  }
+
+  suspend fun updateConversationTags(id: String, tags: List<String>) = withContext(dispatchers.io) {
+    chatDao.updateConversationTags(id, json.encodeToString(tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct()), System.currentTimeMillis())
+  }
+
+  suspend fun setMessagePinned(id: String, pinned: Boolean) = withContext(dispatchers.io) {
+    chatDao.setMessagePinned(id, pinned)
+  }
+
+  suspend fun setMessageFeedback(id: String, feedback: String?) = withContext(dispatchers.io) {
+    chatDao.setMessageFeedback(id, feedback)
+  }
+
+  suspend fun findConversationIdsMatchingContent(accountId: String, query: String): Set<String> =
+    withContext(dispatchers.io) {
+      val clean = query.trim()
+      if (clean.length < 2) emptySet()
+      else chatDao.findConversationIdsMatchingContent(accountId, escapeLike(clean)).toSet()
+    }
+
+  suspend fun forkConversation(
+    accountId: String,
+    sourceConversationId: String,
+    upToMessageId: String,
+    newConversationId: String,
+  ): ChatConversation? = withContext(dispatchers.io) {
+    val source = chatDao.getConversation(sourceConversationId)?.toDomain(json) ?: return@withContext null
+    val allMsgs = chatDao.getMessages(sourceConversationId)
+    val cutoffIdx = allMsgs.indexOfFirst { it.id == upToMessageId }
+    if (cutoffIdx < 0) return@withContext null
+    val slice = allMsgs.subList(0, cutoffIdx + 1)
+    val now = System.currentTimeMillis()
+    val forked = source.copy(
+      id = newConversationId,
+      title = "Nhánh: ${source.title.take(56)}",
+      createdAtMs = now,
+      updatedAtMs = now,
+      isPinned = false,
+      parentConversationId = source.id,
+      forkedFromMessageId = upToMessageId,
+      taskStatus = "idle",
+      taskPauseReason = null,
+      isIncognito = false,
+    )
+    chatDao.upsertConversation(forked.toEntity(json))
+    slice.forEachIndexed { index, msg ->
+      chatDao.upsertMessage(
+        msg.copy(
+          id = "${newConversationId}_m$index",
+          conversationId = newConversationId,
+          accountId = accountId,
+          createdAtMs = msg.createdAtMs,
+        ),
+      )
+    }
+    forked
+  }
+
+  fun observeFolders(accountId: String): Flow<List<ChatFolder>> =
+    chatFolderDao.observeFolders(accountId).map { list -> list.map { it.toDomain() } }
+
+  suspend fun upsertFolder(folder: ChatFolder) = withContext(dispatchers.io) {
+    chatFolderDao.upsert(folder.toEntity())
+  }
+
+  suspend fun deleteFolder(id: String) = withContext(dispatchers.io) {
+    chatFolderDao.deleteById(id)
+  }
+
+  suspend fun recordStat(key: String, delta: Int = 1) = withContext(dispatchers.io) {
+    runCatching { usageStatDao.increment(key, delta) }
+  }
+
+  suspend fun recordUsageEvent(event: UsageEventRecord) = withContext(dispatchers.io) {
+    runCatching { usageEventDao.insert(event.toEntity()) }
+  }
+
+  fun observeUsageEventsForConversation(conversationId: String): Flow<List<UsageEventRecord>> =
+    usageEventDao.observeForConversation(conversationId).map { list -> list.map { it.toDomain() } }
 
   suspend fun saveCompactSummary(id: String, summary: String) = withContext(dispatchers.io) {
     chatDao.saveCompactSummary(id, summary)
@@ -99,6 +192,7 @@ class AssistantRepositoryImpl @Inject constructor(
   }
 
   suspend fun deleteConversation(id: String) = withContext(dispatchers.io) {
+    usageEventDao.deleteForConversation(id)
     chatDao.deleteMessagesForConversation(id)
     chatDao.deleteConversation(id)
   }
@@ -503,7 +597,7 @@ class AssistantRepositoryImpl @Inject constructor(
     raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 }
 
-private fun ChatConversationEntity.toDomain() = ChatConversation(
+private fun ChatConversationEntity.toDomain(json: Json) = ChatConversation(
   id = id,
   accountId = accountId,
   title = title,
@@ -520,9 +614,13 @@ private fun ChatConversationEntity.toDomain() = ChatConversation(
   compactSummary = compactSummary,
   taskStatus = taskStatus,
   taskPauseReason = taskPauseReason,
+  folder = folder,
+  tags = runCatching { json.decodeFromString<List<String>>(tagsJson) }.getOrDefault(emptyList()),
+  parentConversationId = parentConversationId,
+  forkedFromMessageId = forkedFromMessageId,
 )
 
-private fun ChatConversation.toEntity() = ChatConversationEntity(
+private fun ChatConversation.toEntity(json: Json) = ChatConversationEntity(
   id = id,
   accountId = accountId,
   title = title,
@@ -539,6 +637,28 @@ private fun ChatConversation.toEntity() = ChatConversationEntity(
   compactSummary = compactSummary,
   taskStatus = taskStatus,
   taskPauseReason = taskPauseReason,
+  folder = folder,
+  tagsJson = json.encodeToString(tags),
+  parentConversationId = parentConversationId,
+  forkedFromMessageId = forkedFromMessageId,
+)
+
+private fun ChatFolderEntity.toDomain() = ChatFolder(
+  id = id,
+  accountId = accountId,
+  name = name,
+  colorHex = colorHex,
+  iconKey = iconKey,
+  createdAtMs = createdAtMs,
+)
+
+private fun ChatFolder.toEntity() = ChatFolderEntity(
+  id = id,
+  accountId = accountId,
+  name = name,
+  colorHex = colorHex,
+  iconKey = iconKey,
+  createdAtMs = createdAtMs,
 )
 
 private fun ChatMessageEntity.toDomain(json: Json) = ChatMessage(
@@ -564,6 +684,15 @@ private fun ChatMessageEntity.toDomain(json: Json) = ChatMessage(
   durationMs = durationMs,
   waitedMs = waitedMs,
   isSystemNotice = isSystemNotice,
+  isPinned = isPinned,
+  feedback = feedback,
+  promptTokens = promptTokens,
+  completionTokens = completionTokens,
+  cachedInputTokens = cachedInputTokens,
+  cacheWriteTokens = cacheWriteTokens,
+  cacheReported = cacheReported,
+  reasoningContent = reasoningContent,
+  contextSummary = contextSummary,
 )
 
 private fun ChatMessage.toEntity(accountId: String, json: Json) = ChatMessageEntity(
@@ -589,6 +718,45 @@ private fun ChatMessage.toEntity(accountId: String, json: Json) = ChatMessageEnt
   chatHistoryMatchesJson = json.encodeToString(chatHistoryMatches),
   memoryReceiptsJson = json.encodeToString(memoryReceipts),
   webSourcesJson = json.encodeToString(webSources),
+  isPinned = isPinned,
+  feedback = feedback,
+  promptTokens = promptTokens,
+  completionTokens = completionTokens,
+  cachedInputTokens = cachedInputTokens,
+  cacheWriteTokens = cacheWriteTokens,
+  cacheReported = cacheReported,
+  reasoningContent = reasoningContent,
+  contextSummary = contextSummary,
+)
+
+private fun UsageEventEntity.toDomain() = UsageEventRecord(
+  id = id,
+  conversationId = conversationId,
+  turnId = turnId,
+  providerName = providerName,
+  model = model,
+  inputTokens = inputTokens,
+  outputTokens = outputTokens,
+  cachedTokens = cachedTokens,
+  cacheWriteTokens = cacheWriteTokens,
+  reasoningTokens = reasoningTokens,
+  cacheReported = cacheReported,
+  createdAtMs = createdAtMs,
+)
+
+private fun UsageEventRecord.toEntity() = UsageEventEntity(
+  id = id,
+  conversationId = conversationId,
+  turnId = turnId,
+  providerName = providerName,
+  model = model,
+  inputTokens = inputTokens,
+  outputTokens = outputTokens,
+  cachedTokens = cachedTokens,
+  cacheWriteTokens = cacheWriteTokens,
+  reasoningTokens = reasoningTokens,
+  cacheReported = cacheReported,
+  createdAtMs = createdAtMs,
 )
 
 private fun AiMemoryEntity.toDomain() = AiMemoryItem(

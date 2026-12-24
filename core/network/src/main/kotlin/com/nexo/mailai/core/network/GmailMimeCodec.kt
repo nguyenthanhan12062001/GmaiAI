@@ -1,6 +1,5 @@
 package com.nexo.mailai.core.network
 
-import android.util.Base64
 import com.nexo.mailai.core.common.EmailTextSanitizer
 import com.nexo.mailai.core.model.MailAttachment
 import com.nexo.mailai.core.model.MailMessage
@@ -8,19 +7,75 @@ import com.nexo.mailai.core.model.MailThreadSummary
 import com.nexo.mailai.core.model.ThreadDetail
 import kotlin.math.abs
 
-/** Pure-Android codec converting Gmail REST payloads and building RFC 2822 raw messages. */
+data class UnsubscribeInfo(
+  val url: String? = null,
+  val mailto: String? = null,
+  val oneClickPost: Boolean = false,
+)
+
+/**
+ * Pure-Kotlin codec converting Gmail REST payloads and building RFC 2822 raw messages.
+ * Uses pure-Kotlin Base64/Base64URL so it runs identically on API 24+ and JVM unit tests.
+ */
 object GmailMimeCodec {
 
-  fun decodeBase64Url(data: String?): String {
-    if (data.isNullOrBlank()) return ""
-    return runCatching {
-      val bytes = Base64.decode(data, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
-      String(bytes, Charsets.UTF_8)
-    }.getOrDefault("")
+  private const val BASE64_STD = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  private const val BASE64_URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+  fun decodeBase64UrlBytes(data: String?): ByteArray {
+    if (data.isNullOrBlank()) return ByteArray(0)
+    val clean = data.replace("\r", "").replace("\n", "").replace(" ", "").trimEnd('=')
+    if (clean.isEmpty()) return ByteArray(0)
+    val out = ArrayList<Byte>((clean.length * 3) / 4)
+    var buffer = 0
+    var bitsLeft = 0
+    for (ch in clean) {
+      val value = when (ch) {
+        in 'A'..'Z' -> ch - 'A'
+        in 'a'..'z' -> ch - 'a' + 26
+        in '0'..'9' -> ch - '0' + 52
+        '-', '+' -> 62
+        '_', '/' -> 63
+        else -> continue
+      }
+      buffer = (buffer shl 6) or value
+      bitsLeft += 6
+      if (bitsLeft >= 8) {
+        bitsLeft -= 8
+        out.add(((buffer shr bitsLeft) and 0xFF).toByte())
+      }
+    }
+    return out.toByteArray()
   }
 
-  fun encodeBase64Url(raw: String): String =
-    Base64.encodeToString(raw.toByteArray(Charsets.UTF_8), Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+  fun decodeBase64Url(data: String?): String =
+    runCatching { String(decodeBase64UrlBytes(data), Charsets.UTF_8) }.getOrDefault("")
+
+  fun encodeBase64Url(raw: String): String = encodeBytes(raw.toByteArray(Charsets.UTF_8), BASE64_URL, pad = false)
+
+  fun encodeBase64Mime(raw: String): String {
+    val b64 = encodeBytes(raw.toByteArray(Charsets.UTF_8), BASE64_STD, pad = true)
+    return b64.chunked(76).joinToString("\r\n")
+  }
+
+  private fun encodeBytes(bytes: ByteArray, alphabet: String, pad: Boolean): String {
+    if (bytes.isEmpty()) return ""
+    val sb = StringBuilder(((bytes.size + 2) / 3) * 4)
+    var i = 0
+    while (i < bytes.size) {
+      val b0 = bytes[i].toInt() and 0xFF
+      val has1 = i + 1 < bytes.size
+      val has2 = i + 2 < bytes.size
+      val b1 = if (has1) bytes[i + 1].toInt() and 0xFF else 0
+      val b2 = if (has2) bytes[i + 2].toInt() and 0xFF else 0
+      sb.append(alphabet[(b0 shr 2) and 0x3F])
+      sb.append(alphabet[((b0 shl 4) or (b1 shr 4)) and 0x3F])
+      if (has1) sb.append(alphabet[((b1 shl 2) or (b2 shr 6)) and 0x3F]) else if (pad) sb.append('=')
+      if (has2) sb.append(alphabet[b2 and 0x3F]) else if (pad) sb.append('=')
+      i += 3
+    }
+    return sb.toString()
+  }
 
   fun buildRfc2822Raw(
     fromEmail: String,
@@ -30,6 +85,7 @@ object GmailMimeCodec {
     subject: String,
     body: String,
     inReplyTo: String? = null,
+    htmlBody: String? = null,
   ): String = buildString {
     append("From: ").append(fromEmail.trim()).append("\r\n")
     append("To: ").append(to.joinToString(", ") { it.trim() }).append("\r\n")
@@ -41,14 +97,28 @@ object GmailMimeCodec {
       append("References: ").append(inReplyTo.trim()).append("\r\n")
     }
     append("MIME-Version: 1.0\r\n")
-    append("Content-Type: text/plain; charset=\"UTF-8\"\r\n")
-    append("Content-Transfer-Encoding: base64\r\n\r\n")
-    append(Base64.encodeToString(body.toByteArray(Charsets.UTF_8), Base64.DEFAULT))
+    if (!htmlBody.isNullOrBlank()) {
+      val boundary = "mailai_alt_${abs(subject.hashCode() xor body.hashCode())}"
+      append("Content-Type: multipart/alternative; boundary=\"$boundary\"\r\n\r\n")
+      append("--$boundary\r\n")
+      append("Content-Type: text/plain; charset=\"UTF-8\"\r\n")
+      append("Content-Transfer-Encoding: base64\r\n\r\n")
+      append(encodeBase64Mime(body)).append("\r\n\r\n")
+      append("--$boundary\r\n")
+      append("Content-Type: text/html; charset=\"UTF-8\"\r\n")
+      append("Content-Transfer-Encoding: base64\r\n\r\n")
+      append(encodeBase64Mime(htmlBody)).append("\r\n\r\n")
+      append("--$boundary--\r\n")
+    } else {
+      append("Content-Type: text/plain; charset=\"UTF-8\"\r\n")
+      append("Content-Transfer-Encoding: base64\r\n\r\n")
+      append(encodeBase64Mime(body))
+    }
   }
 
   private fun encodeMimeHeader(value: String): String {
     if (value.all { it.code < 128 }) return value.replace("\r", " ").replace("\n", " ")
-    val encoded = Base64.encodeToString(value.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+    val encoded = encodeBytes(value.toByteArray(Charsets.UTF_8), BASE64_STD, pad = true)
     return "=?UTF-8?B?$encoded?="
   }
 
@@ -66,6 +136,24 @@ object GmailMimeCodec {
       val trimmed = fromHeader.trim()
       trimmed.substringBefore('@') to trimmed
     }
+  }
+
+  fun parseListUnsubscribe(
+    listUnsubscribeHeader: String?,
+    listUnsubscribePostHeader: String?,
+  ): UnsubscribeInfo {
+    if (listUnsubscribeHeader.isNullOrBlank()) return UnsubscribeInfo()
+    val candidates = Regex("<([^>]+)>").findAll(listUnsubscribeHeader)
+      .map { it.groupValues[1].trim() }
+      .toList()
+      .ifEmpty { listUnsubscribeHeader.split(',').map { it.trim() }.filter { it.isNotBlank() } }
+    val url = candidates.firstOrNull {
+      it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true)
+    }
+    val mailto = candidates.firstOrNull { it.startsWith("mailto:", ignoreCase = true) }
+    val oneClick = listUnsubscribePostHeader
+      ?.contains("List-Unsubscribe=One-Click", ignoreCase = true) == true && url != null
+    return UnsubscribeInfo(url = url, mailto = mailto, oneClickPost = oneClick)
   }
 
   private fun headerValue(headers: List<GmailHeaderDto>?, name: String): String? =
@@ -118,6 +206,12 @@ object GmailMimeCodec {
       val cleanText = plain.ifBlank { EmailTextSanitizer.toCleanPlainText(html, maxChars = 20_000) }
         .ifBlank { m.snippet.orEmpty() }
       val labels = m.labelIds.orEmpty()
+      val unsub = parseListUnsubscribe(
+        headerValue(headers, "List-Unsubscribe"),
+        headerValue(headers, "List-Unsubscribe-Post"),
+      )
+      val replyToRaw = headerValue(headers, "Reply-To")
+      val replyToAddr = replyToRaw?.let { parseSender(it).second.ifBlank { it.trim() } }?.takeIf { it.isNotBlank() }
       MailMessage(
         accountId = accountId,
         messageId = m.id,
@@ -134,8 +228,13 @@ object GmailMimeCodec {
         attachments = collectAttachments(m.id, m.payload),
         isUnread = "UNREAD" in labels,
         isStarred = "STARRED" in labels,
+        unsubscribeUrl = unsub.url,
+        unsubscribeMailto = unsub.mailto,
+        unsubscribePostOneClick = unsub.oneClickPost,
+        replyToEmail = replyToAddr,
       )
     }
+    val latestUnsubMsg = messages.lastOrNull { !it.unsubscribeUrl.isNullOrBlank() || !it.unsubscribeMailto.isNullOrBlank() }
     return ThreadDetail(
       accountId = accountId,
       threadId = dto.id,
@@ -144,6 +243,9 @@ object GmailMimeCodec {
       labelIds = allLabels,
       isStarred = "STARRED" in allLabels,
       isImportant = "IMPORTANT" in allLabels,
+      unsubscribeUrl = latestUnsubMsg?.unsubscribeUrl,
+      unsubscribeMailto = latestUnsubMsg?.unsubscribeMailto,
+      unsubscribePostOneClick = latestUnsubMsg?.unsubscribePostOneClick ?: false,
     )
   }
 
