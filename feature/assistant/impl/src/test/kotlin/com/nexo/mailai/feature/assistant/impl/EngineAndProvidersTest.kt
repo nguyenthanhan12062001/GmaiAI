@@ -8,14 +8,21 @@ import com.nexo.mailai.core.model.AiProviderId
 import com.nexo.mailai.core.model.ChatMessage
 import com.nexo.mailai.core.model.MessageRole
 import com.nexo.mailai.core.model.SearchDepth
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.nexo.mailai.core.common.AppError
+import java.util.concurrent.TimeoutException
 
 class EngineAndProvidersTest {
 
@@ -137,6 +144,104 @@ class EngineAndProvidersTest {
     val fallback = LlmHistoryCompactor.summarizeWithLlm(failingProvider, "gemini-4-hydrogen", older, "Prior note")
     assertTrue(fallback.isNotBlank())
     assertTrue(fallback.contains("Prior note") || fallback.contains("INV-"))
+
+    val hangingProvider = object : LlmProvider {
+      override val providerId = AiProviderId.GEMINI
+      override fun stream(request: LlmRequest): Flow<StreamEvent> = flow {
+        delay(60_000L)
+      }
+      override suspend fun listModels(): Result<List<AiModelInfo>> = Result.success(emptyList())
+    }
+
+    val timedOutFallback = LlmHistoryCompactor.summarizeWithLlm(
+      provider = hangingProvider,
+      modelId = "gemini-4-hydrogen",
+      older = older,
+      previousSummary = "Existing summary",
+      timeoutMs = 500L,
+    )
+    assertTrue(timedOutFallback.contains("Existing summary"))
+    assertTrue(timedOutFallback.contains("INV-"))
+  }
+
+  @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+  @Test
+  fun executeWithStallWatchdogCancelsOnlyHungChildAndPreservesTimeoutError() = runTest {
+    var activity = 0L
+    var noticeSeen = false
+    val outcome = executeWithStallWatchdog(
+      watchdogScope = this,
+      timeoutMs = 5_000L,
+      noticeMs = 2_000L,
+      pollIntervalMs = 1_000L,
+      nowMs = { currentTime },
+      isPaused = { false },
+      lastActivityMs = { activity },
+      resetActivityMs = { activity = currentTime },
+      onNotice = { noticeSeen = true },
+      timeoutErrorFactory = { AppError.Network(message = "Stalled > 5s") },
+    ) {
+      delay(60_000L)
+    }
+    assertTrue(noticeSeen)
+    assertTrue(outcome.timedOut)
+    assertNotNull(outcome.error)
+    assertEquals("Stalled > 5s", outcome.error?.message)
+
+    // Pre-stream runtime exception must also be captured without leaking silently.
+    val preStreamErrorOutcome = executeWithStallWatchdog(
+      watchdogScope = this,
+      timeoutMs = 5_000L,
+      noticeMs = 2_000L,
+      pollIntervalMs = 1_000L,
+      nowMs = { currentTime },
+      isPaused = { false },
+      lastActivityMs = { currentTime },
+      resetActivityMs = {},
+      onNotice = {},
+      timeoutErrorFactory = { AppError.Network(message = "Stalled") },
+    ) {
+      throw IllegalStateException("Unexpected compaction state")
+    }
+    assertFalse(preStreamErrorOutcome.timedOut)
+    assertEquals("Unexpected compaction state", preStreamErrorOutcome.error?.message)
+
+    // Caller cancellation (e.g., user Stop) must still propagate CancellationException.
+    val job = async {
+      executeWithStallWatchdog(
+        watchdogScope = this,
+        timeoutMs = 10_000L,
+        noticeMs = 4_000L,
+        pollIntervalMs = 1_000L,
+        nowMs = { currentTime },
+        isPaused = { false },
+        lastActivityMs = { currentTime },
+        resetActivityMs = {},
+        onNotice = {},
+        timeoutErrorFactory = { AppError.Network(message = "Stalled") },
+      ) {
+        delay(30_000L)
+      }
+    }
+    delay(500L)
+    job.cancel()
+    assertTrue(job.isCancelled)
+  }
+
+  @Test
+  fun syntaxHighlighterHandlesHugeJsonWithoutTruncatingTextOrLagging() {
+    val entries = (1..800).joinToString(",") { i -> """"key_$i":"value_$i"""" }
+    val hugeJson = "{$entries,\"tail_marker\":\"end\"}"
+    assertTrue(hugeJson.length > SyntaxHighlighter.MAX_HIGHLIGHT_CHARS)
+
+    val t0 = System.nanoTime()
+    val highlighted = SyntaxHighlighter.highlight(hugeJson, "json", isDark = true)
+    val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+
+    assertEquals(hugeJson, highlighted.text)
+    assertTrue(highlighted.text.endsWith("\"tail_marker\":\"end\"}"))
+    assertTrue("Syntax highlighting huge JSON took too long: ${elapsedMs}ms", elapsedMs < 2_000L)
+    assertTrue(highlighted.spanStyles.isNotEmpty())
   }
 
   @Test
@@ -161,5 +266,159 @@ class EngineAndProvidersTest {
     assertTrue(prompt.contains("Guest mode"))
     assertTrue(prompt.contains("Gmail is not connected yet"))
     assertFalse(prompt.contains("Active Gmail account:"))
+  }
+
+  @Test
+  fun userMessageDeliveryStatusSwitchesOnceDispatchedToModelOrStreaming() {
+    val preparingState = AssistantUiState(
+      isRunning = true,
+      isSentToModel = false,
+      streamingMessage = ChatMessage(
+        id = "a1",
+        conversationId = "c1",
+        role = MessageRole.ASSISTANT,
+        content = "",
+        createdAtMs = 1L,
+        isStreaming = true,
+      ),
+    )
+    assertTrue(isUserMessagePendingDelivery(isUser = true, isLatestUserMessage = true, state = preparingState))
+    assertFalse(isUserMessagePendingDelivery(isUser = true, isLatestUserMessage = false, state = preparingState))
+
+    val dispatchedState = preparingState.copy(isSentToModel = true)
+    assertFalse(isUserMessagePendingDelivery(isUser = true, isLatestUserMessage = true, state = dispatchedState))
+
+    val streamingTextState = preparingState.copy(
+      isSentToModel = false,
+      streamingMessage = preparingState.streamingMessage?.copy(content = "Đang phân tích"),
+    )
+    assertFalse(isUserMessagePendingDelivery(isUser = true, isLatestUserMessage = true, state = streamingTextState))
+
+    val finishedState = AssistantUiState(isRunning = false, isSentToModel = false)
+    assertFalse(isUserMessagePendingDelivery(isUser = true, isLatestUserMessage = true, state = finishedState))
+  }
+
+  @Test
+  fun kiloChunkParserParsesReasoningDetailsAndLengthTruncation() {
+    val parser = KiloChunkParser()
+    val reasoningEvents = parser.feed(
+      json.parseToJsonElement(
+        """{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"Bước 1: Kiểm tra..."}]}}]}""",
+      ),
+    )
+    assertEquals(listOf(StreamEvent.ReasoningDelta("Bước 1: Kiểm tra...")), reasoningEvents)
+
+    val truncatedEvents = parser.feed(
+      json.parseToJsonElement("""{"choices":[{"delta":{},"finish_reason":"length"}]}"""),
+    )
+    assertEquals(listOf(StreamEvent.Truncated("length")), truncatedEvents)
+  }
+
+  @Test
+  fun turnResponseRecoveryHandlesLongReasoningOnlyAndTruncatedAnswers() {
+    // 1) Reasoning-only round with NO tool calls must nudge with disableThinking = true.
+    val reasoningOnlyPlan = TurnResponseRecovery.nextContinuation(
+      roundText = "",
+      roundReasoning = "Suy luận chi tiết: kết luận đáp án là A.",
+      roundTruncated = true,
+      hasPriorToolsOrToolResult = false,
+      continuationsUsed = 0,
+    )
+    assertNotNull(reasoningOnlyPlan)
+    assertTrue(reasoningOnlyPlan!!.disableThinking)
+    assertNull(reasoningOnlyPlan.assistantPartialText)
+    assertTrue(reasoningOnlyPlan.nudgeUserPrompt.contains("kết luận đáp án là A"))
+
+    // 2) Truncated long answer must resume seamlessly from partial text.
+    val truncatedAnswerPlan = TurnResponseRecovery.nextContinuation(
+      roundText = "Đây là phần đầu câu trả lời bị cắt",
+      roundReasoning = "",
+      roundTruncated = true,
+      hasPriorToolsOrToolResult = false,
+      continuationsUsed = 0,
+    )
+    assertNotNull(truncatedAnswerPlan)
+    assertEquals("Đây là phần đầu câu trả lời bị cắt", truncatedAnswerPlan!!.assistantPartialText)
+    assertTrue(truncatedAnswerPlan.disableThinking)
+
+    // 3) Exhausting continuations stops retrying and emptyCompletionError exposes actionable copy.
+    assertNull(
+      TurnResponseRecovery.nextContinuation(
+        roundText = "",
+        roundReasoning = "thought",
+        roundTruncated = true,
+        hasPriorToolsOrToolResult = false,
+        continuationsUsed = TurnResponseRecovery.MAX_CONTINUATIONS,
+      ),
+    )
+    val err = TurnResponseRecovery.emptyCompletionError(reasoningChars = 900)
+    assertTrue(err.message.contains("900"))
+    assertTrue(err.message.contains("Thử lại"))
+  }
+
+  @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+  @Test
+  fun runStreamWithIdleTimeoutAllowsLongActiveStreamAndCatchesThinkingStall() = runTest {
+    // Long active stream (total > idleTimeoutMs) completes cleanly because chunks reset idle clock.
+    var completed = false
+    runStreamWithIdleTimeout(
+      idleTimeoutMs = 10_000L,
+      thinkingOnlyTimeoutMs = 10_000L,
+      pollIntervalMs = 1_000L,
+      nowMs = { currentTime },
+    ) { onChunkActivity, onVisibleOutput ->
+      delay(2_000L)
+      onChunkActivity()
+      onVisibleOutput()
+      repeat(8) {
+        delay(4_000L)
+        onChunkActivity()
+      }
+      completed = true
+    }
+    assertTrue(completed)
+
+    // Stream emitting only thought chunks beyond thinkingOnlyTimeoutMs times out for failover.
+    var timedOut = false
+    try {
+      runStreamWithIdleTimeout(
+        idleTimeoutMs = 20_000L,
+        thinkingOnlyTimeoutMs = 5_000L,
+        pollIntervalMs = 1_000L,
+        nowMs = { currentTime },
+      ) { onChunkActivity, _ ->
+        repeat(15) {
+          delay(1_000L)
+          onChunkActivity()
+        }
+      }
+    } catch (_: TimeoutException) {
+      timedOut = true
+    }
+    assertTrue(timedOut)
+  }
+
+  @Test
+  fun kiloChunkParserSplitsThinkTagsAcrossChunksWithoutDelayingNormalText() {
+    val parser = KiloChunkParser()
+    val ev1 = parser.feed(json.parseToJsonElement("""{"choices":[{"delta":{"content":"<thi"}}]}"""))
+    assertTrue(ev1.isEmpty())
+
+    val ev2 = parser.feed(json.parseToJsonElement("""{"choices":[{"delta":{"content":"nk>Bước 1\nPhân tích</thi"}}]}"""))
+    assertEquals(listOf(StreamEvent.ReasoningDelta("Bước 1\nPhân tích")), ev2)
+
+    val ev3 = parser.feed(json.parseToJsonElement("""{"choices":[{"delta":{"content":"nk>Trả lời chính"}}]}"""))
+    assertEquals(listOf(StreamEvent.TextDelta("Trả lời chính")), ev3)
+
+    // Normal text that doesn't start with <think> must emit immediately on chunk 1 with 0 buffering.
+    val normalParser = KiloChunkParser()
+    val immediate = normalParser.feed(json.parseToJsonElement("""{"choices":[{"delta":{"content":"Xin"}}]}"""))
+    assertEquals(listOf(StreamEvent.TextDelta("Xin")), immediate)
+
+    // Truncated stream inside <think> flushes tail to ReasoningDelta while keeping roundText empty.
+    val truncatedThink = KiloChunkParser()
+    assertTrue(truncatedThink.feed(json.parseToJsonElement("""{"choices":[{"delta":{"content":"<think>Đang nghĩ</thi"}}]}""")).isNotEmpty())
+    val flushed = truncatedThink.flushContentTail()
+    assertEquals(listOf(StreamEvent.ReasoningDelta("</thi")), flushed)
   }
 }

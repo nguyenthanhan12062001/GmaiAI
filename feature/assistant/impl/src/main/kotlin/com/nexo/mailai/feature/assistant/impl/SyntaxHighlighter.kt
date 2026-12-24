@@ -55,6 +55,15 @@ object SyntaxHighlighter {
     "echo", "fi", "then", "done", "esac", "local", "sudo", "export",
   )
 
+  internal const val MAX_HIGHLIGHT_CHARS = 12_000
+
+  private fun isFollowedByColon(code: String, startIndex: Int): Boolean {
+    var k = startIndex
+    val n = code.length
+    while (k < n && code[k].isWhitespace()) k++
+    return k < n && code[k] == ':'
+  }
+
   fun highlight(code: String, language: String, isDark: Boolean): AnnotatedString {
     if (code.isEmpty()) return AnnotatedString("")
     val lang = language.trim().lowercase()
@@ -65,8 +74,9 @@ object SyntaxHighlighter {
 
     return buildAnnotatedString {
       val n = code.length
+      val limit = minOf(n, MAX_HIGHLIGHT_CHARS)
       var i = 0
-      while (i < n) {
+      while (i < limit) {
         val ch = code[i]
         when {
           // Single-line comment // or # or --
@@ -102,7 +112,7 @@ object SyntaxHighlighter {
               }
             }
             val token = code.substring(i, j)
-            val isJsonKey = jsonLike && quote == '"' && code.drop(j).trimStart().startsWith(":")
+            val isJsonKey = jsonLike && quote == '"' && isFollowedByColon(code, j)
             pushStyle(
               SpanStyle(
                 color = if (isJsonKey) p.type else p.string,
@@ -156,6 +166,9 @@ object SyntaxHighlighter {
             i++
           }
         }
+      }
+      if (i < n) {
+        append(code.substring(i))
       }
     }
   }

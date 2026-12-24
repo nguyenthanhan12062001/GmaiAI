@@ -3,6 +3,11 @@ package com.nexo.mailai.feature.assistant.impl
 import com.nexo.mailai.core.common.runCatchingCancellable
 import com.nexo.mailai.core.model.ChatMessage
 import com.nexo.mailai.core.model.MessageRole
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeout
 
 /**
  * Chunked LLM-backed conversation compactor with half-split fallback when output is dense/truncated
@@ -12,6 +17,7 @@ internal object LlmHistoryCompactor {
   private const val MAX_INPUT_CHARS = 14_000
   private const val MIN_SPLIT_CHARS = 1_024
   private const val MAX_SUMMARY_CHARS = 6_000
+  internal const val DEFAULT_COMPACT_TIMEOUT_MS = 20_000L
   private const val COMPACT_PROMPT =
     "Summarize this email assistant conversation transcript concisely for continuation. " +
       "Preserve user goals, email senders/subjects/threadIds mentioned, key decisions, constraints, " +
@@ -23,63 +29,71 @@ internal object LlmHistoryCompactor {
     modelId: String,
     older: List<ChatMessage>,
     previousSummary: String?,
+    timeoutMs: Long = DEFAULT_COMPACT_TIMEOUT_MS,
   ): String {
     val chunks = transcriptChunks(older, previousSummary, MAX_INPUT_CHARS).toList()
     if (chunks.isEmpty()) return previousSummary.orEmpty()
 
-    return runCatchingCancellable {
-      val partials = mutableListOf<String>()
-      suspend fun requestSummary(chunk: String): String {
-        val compactModelId = if (provider.providerId == com.nexo.mailai.core.model.AiProviderId.GEMINI) {
-          GEMINI_FALLBACK_MODEL
-        } else {
-          modelId
+    return try {
+      withTimeout(timeoutMs) {
+        val partials = mutableListOf<String>()
+        suspend fun requestSummary(chunk: String): String {
+          val compactModelId = if (provider.providerId == com.nexo.mailai.core.model.AiProviderId.GEMINI) {
+            GEMINI_FALLBACK_MODEL
+          } else {
+            modelId
+          }
+          val req = LlmRequest(
+            systemPrompt = COMPACT_PROMPT,
+            messages = listOf(LlmMessage(LlmRole.USER, chunk)),
+            tools = emptyList(),
+            modelId = compactModelId,
+            maxOutputTokens = 1_536,
+            disableThinking = true,
+          )
+          val out = StringBuilder()
+          provider.stream(req).collect { ev ->
+            if (ev is StreamEvent.TextDelta) out.append(ev.delta)
+          }
+          return out.toString().trim()
         }
-        val req = LlmRequest(
-          systemPrompt = COMPACT_PROMPT,
-          messages = listOf(LlmMessage(LlmRole.USER, chunk)),
-          tools = emptyList(),
-          modelId = compactModelId,
-          maxOutputTokens = 1_536,
-          disableThinking = true,
-        )
-        val out = StringBuilder()
-        provider.stream(req).collect { ev ->
-          if (ev is StreamEvent.TextDelta) out.append(ev.delta)
-        }
-        return out.toString().trim()
-      }
 
-      suspend fun summarizeChunk(chunk: String, depth: Int) {
-        val res = runCatchingCancellable { requestSummary(chunk) }
-        val text = res.getOrNull().orEmpty()
-        if (text.isNotBlank() && text.length <= MAX_SUMMARY_CHARS) {
-          partials += text
-          return
-        }
-        if (depth < 1 && chunk.length > MIN_SPLIT_CHARS) {
-          val mid = splitPoint(chunk)
-          if (mid > 0 && mid < chunk.length) {
-            summarizeChunk(chunk.substring(0, mid), depth + 1)
-            summarizeChunk(chunk.substring(mid), depth + 1)
+        suspend fun summarizeChunk(chunk: String, depth: Int) {
+          val res = runCatchingCancellable { requestSummary(chunk) }
+          val text = res.getOrNull().orEmpty()
+          if (text.isNotBlank() && text.length <= MAX_SUMMARY_CHARS) {
+            partials += text
             return
           }
+          if (depth < 1 && chunk.length > MIN_SPLIT_CHARS) {
+            val mid = splitPoint(chunk)
+            if (mid > 0 && mid < chunk.length) {
+              summarizeChunk(chunk.substring(0, mid), depth + 1)
+              summarizeChunk(chunk.substring(mid), depth + 1)
+              return
+            }
+          }
+          res.exceptionOrNull()?.let { throw it }
+          error("Mô hình trả về bản tóm tắt rỗng hoặc vượt giới hạn.")
         }
-        res.exceptionOrNull()?.let { throw it }
-        error("Mô hình trả về bản tóm tắt rỗng hoặc vượt giới hạn.")
-      }
 
-      chunks.forEach { summarizeChunk(it, depth = 0) }
-      if (partials.isEmpty()) {
-        HistoryCompactor.buildCompactSummary(older, previousSummary)
-      } else if (partials.size == 1) {
-        partials.single().take(MAX_SUMMARY_CHARS)
-      } else {
-        val mergedInput = partials.joinToString("\n--- Đoạn tóm tắt ---\n").take(MAX_INPUT_CHARS)
-        val merged = runCatchingCancellable { requestSummary(mergedInput) }.getOrNull().orEmpty()
-        merged.ifBlank { partials.joinToString("\n").take(MAX_SUMMARY_CHARS) }.take(MAX_SUMMARY_CHARS)
+        chunks.forEach { summarizeChunk(it, depth = 0) }
+        if (partials.isEmpty()) {
+          HistoryCompactor.buildCompactSummary(older, previousSummary)
+        } else if (partials.size == 1) {
+          partials.single().take(MAX_SUMMARY_CHARS)
+        } else {
+          val mergedInput = partials.joinToString("\n--- Đoạn tóm tắt ---\n").take(MAX_INPUT_CHARS)
+          val merged = runCatchingCancellable { requestSummary(mergedInput) }.getOrNull().orEmpty()
+          merged.ifBlank { partials.joinToString("\n").take(MAX_SUMMARY_CHARS) }.take(MAX_SUMMARY_CHARS)
+        }
       }
-    }.getOrElse {
+    } catch (_: TimeoutCancellationException) {
+      currentCoroutineContext().ensureActive()
+      HistoryCompactor.buildCompactSummary(older, previousSummary)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Throwable) {
       HistoryCompactor.buildCompactSummary(older, previousSummary)
     }
   }

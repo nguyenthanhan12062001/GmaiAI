@@ -34,23 +34,30 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
+import java.util.concurrent.TimeoutException
 import javax.inject.Inject
 import javax.inject.Named
 import javax.inject.Singleton
 
 const val KILO_BASE_URL = "https://api.kilo.ai/api/gateway"
 const val KILO_DEFAULT_MODEL = "kilo-auto/free"
+private const val KILO_STREAM_IDLE_TIMEOUT_MS = 35_000L
 
 /**
  * Pure OpenAI-compatible SSE chunk parser/accumulator for Kilo Free Gateway:
  * - Merges tool_calls when gateways rotate `id` on name-less argument fragments
- * - Supports `delta.content` as string or JsonArray of text parts
+ * - Supports `delta.content` as string or JsonArray of text parts, and streams `<think>...</think>` into ReasoningDelta
  * - Replaces (instead of appending) when `function.arguments` is a JsonObject snapshot
  * - Clears accumulators on in-band error chunks or `finish_reason == "error"`
  */
 internal class KiloChunkParser {
+  private enum class ThinkTagState { CHECKING_START, IN_THINK, NORMAL_TEXT }
+
   private val toolAccumulators = LinkedHashMap<String, Triple<StringBuilder, StringBuilder, StringBuilder>>()
   private val indexToId = HashMap<Int, String>()
+  private var thinkState = ThinkTagState.CHECKING_START
+  private val thinkTagBuf = StringBuilder()
   var lastUsage: LlmUsage? = null
     private set
 
@@ -111,19 +118,29 @@ internal class KiloChunkParser {
     val reasoningEl = delta?.get("reasoning_content") ?: delta?.get("reasoning")
     if (reasoningEl is JsonPrimitive && reasoningEl.isString && reasoningEl.content.isNotEmpty()) {
       events += StreamEvent.ReasoningDelta(reasoningEl.content)
+    } else {
+      delta?.get("reasoning_details")?.jsonArrayOrAbsent()?.let { details ->
+        val text = details.joinToString("") { item ->
+          val itemObj = item.jsonObjectOrAbsent()
+          itemObj?.get("text")?.primitiveOrAbsent()?.contentOrNull
+            ?: itemObj?.get("summary")?.primitiveOrAbsent()?.contentOrNull
+            ?: ""
+        }
+        if (text.isNotEmpty()) events += StreamEvent.ReasoningDelta(text)
+      }
     }
 
     delta?.get("content")?.let { content ->
       when {
         content is JsonNull -> Unit
         content is JsonPrimitive && content.isString && content.content.isNotEmpty() -> {
-          events += StreamEvent.TextDelta(content.content)
+          processContentChunk(content.content, events)
         }
         content is JsonArray -> {
           val text = content.joinToString("") { part ->
             (part as? JsonObject)?.get("text")?.primitiveOrAbsent()?.contentOrNull.orEmpty()
           }
-          if (text.isNotEmpty()) events += StreamEvent.TextDelta(text)
+          if (text.isNotEmpty()) processContentChunk(text, events)
         }
       }
     }
@@ -166,8 +183,23 @@ internal class KiloChunkParser {
     if (finishReason == "error") {
       clear()
       throw ApiException(502, "Gateway kết thúc stream với finish_reason=error")
+    } else if (finishReason == "length") {
+      events += StreamEvent.Truncated("length")
     }
     return events
+  }
+
+  fun flushContentTail(): List<StreamEvent> {
+    if (thinkTagBuf.isEmpty()) return emptyList()
+    val tail = thinkTagBuf.toString()
+    thinkTagBuf.setLength(0)
+    val ev = if (thinkState == ThinkTagState.IN_THINK) {
+      StreamEvent.ReasoningDelta(tail)
+    } else {
+      StreamEvent.TextDelta(tail)
+    }
+    thinkState = ThinkTagState.NORMAL_TEXT
+    return listOf(ev)
   }
 
   fun drainToolCalls(): List<LlmToolCall> {
@@ -187,6 +219,65 @@ internal class KiloChunkParser {
   fun clear() {
     toolAccumulators.clear()
     indexToId.clear()
+    thinkState = ThinkTagState.CHECKING_START
+    thinkTagBuf.setLength(0)
+  }
+
+  private fun processContentChunk(chunk: String, out: MutableList<StreamEvent>) {
+    when (thinkState) {
+      ThinkTagState.NORMAL_TEXT -> out += StreamEvent.TextDelta(chunk)
+      ThinkTagState.IN_THINK -> processInThink(chunk, out)
+      ThinkTagState.CHECKING_START -> {
+        thinkTagBuf.append(chunk)
+        val raw = thinkTagBuf.toString()
+        val trimmed = raw.trimStart()
+        when {
+          trimmed.isEmpty() -> {
+            if (raw.length > 32) {
+              thinkTagBuf.setLength(0)
+              thinkState = ThinkTagState.NORMAL_TEXT
+              out += StreamEvent.TextDelta(raw)
+            }
+          }
+          trimmed.startsWith("<think>", ignoreCase = true) -> {
+            thinkTagBuf.setLength(0)
+            thinkState = ThinkTagState.IN_THINK
+            val after = trimmed.substring(7)
+            if (after.isNotEmpty()) processInThink(after, out)
+          }
+          "<think>".startsWith(trimmed, ignoreCase = true) -> Unit
+          else -> {
+            thinkTagBuf.setLength(0)
+            thinkState = ThinkTagState.NORMAL_TEXT
+            out += StreamEvent.TextDelta(raw)
+          }
+        }
+      }
+    }
+  }
+
+  private fun processInThink(chunk: String, out: MutableList<StreamEvent>) {
+    thinkTagBuf.append(chunk)
+    val s = thinkTagBuf.toString()
+    val closeIdx = s.indexOf("</think>", ignoreCase = true)
+    if (closeIdx >= 0) {
+      val thought = s.substring(0, closeIdx)
+      if (thought.isNotEmpty()) out += StreamEvent.ReasoningDelta(thought)
+      val rest = s.substring(closeIdx + "</think>".length)
+      thinkTagBuf.setLength(0)
+      thinkState = ThinkTagState.NORMAL_TEXT
+      if (rest.isNotEmpty()) out += StreamEvent.TextDelta(rest)
+      return
+    }
+    val lastLt = s.lastIndexOf('<')
+    if (lastLt >= 0 && s.length - lastLt < "</think>".length && "</think>".startsWith(s.substring(lastLt), ignoreCase = true)) {
+      if (lastLt > 0) out += StreamEvent.ReasoningDelta(s.substring(0, lastLt))
+      thinkTagBuf.setLength(0)
+      thinkTagBuf.append(s.substring(lastLt))
+    } else {
+      if (s.isNotEmpty()) out += StreamEvent.ReasoningDelta(s)
+      thinkTagBuf.setLength(0)
+    }
   }
 }
 
@@ -282,29 +373,47 @@ class KiloFreeProvider @Inject constructor(
     return if (cachedFreeModels.any { it.id == requestedId }) requestedId else KILO_DEFAULT_MODEL
   }
 
+  fun contextWindowFor(modelId: String): Int? =
+    cachedFreeModels.firstOrNull { it.id == modelId }?.contextWindow
+
   override fun stream(request: LlmRequest): Flow<StreamEvent> = flow {
     val modelId = sanitizeModelId(request.modelId)
-    val payload = buildRequestBody(request, modelId)
-    val httpReq = Request.Builder()
-      .url("$KILO_BASE_URL/chat/completions")
-      .header("Content-Type", "application/json")
-      .header("Accept", "text/event-stream")
-      .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-      .build()
+    var effectiveMaxTokens = request.maxOutputTokens
 
     var attempt = 0
     var emittedAny = false
     while (true) {
       attempt++
+      val payload = buildRequestBody(request.copy(maxOutputTokens = effectiveMaxTokens), modelId)
+      val httpReq = Request.Builder()
+        .url("$KILO_BASE_URL/chat/completions")
+        .header("Content-Type", "application/json")
+        .header("Accept", "text/event-stream")
+        .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+        .build()
+
       val parser = KiloChunkParser()
       try {
-        SseStreamReader.sseJson(sseClient, httpReq).collect { chunk ->
-          parser.feed(chunk).forEach { ev ->
-            if (ev is StreamEvent.TextDelta) emittedAny = true
-            emit(ev)
+        runStreamWithIdleTimeout(
+          idleTimeoutMs = KILO_STREAM_IDLE_TIMEOUT_MS,
+          thinkingOnlyTimeoutMs = null,
+        ) { onChunkActivity, onVisibleOutput ->
+          SseStreamReader.sseJson(sseClient, httpReq).collect { chunk ->
+            onChunkActivity()
+            parser.feed(chunk).forEach { ev ->
+              if (ev is StreamEvent.TextDelta || ev is StreamEvent.ToolCallComplete) {
+                emittedAny = true
+                onVisibleOutput()
+              }
+              emit(ev)
+            }
           }
         }
 
+        parser.flushContentTail().forEach { ev ->
+          if (ev is StreamEvent.TextDelta) emittedAny = true
+          emit(ev)
+        }
         parser.drainToolCalls().forEach { call ->
           emittedAny = true
           emit(StreamEvent.ToolCallComplete(call))
@@ -318,6 +427,11 @@ class KiloFreeProvider @Inject constructor(
         if (classified is AppError.QuotaExhausted) {
           throw classified
         }
+        // Some free models cap max_tokens at 4096/2048 and reject 8192 with HTTP 400.
+        if (!emittedAny && e.code == 400 && isMaxTokensRejected(e.message) && effectiveMaxTokens > 2_048) {
+          effectiveMaxTokens = if (effectiveMaxTokens > 4_096) 4_096 else 2_048
+          continue
+        }
         val canRetry = !emittedAny && RetryPolicy.isRetryable(e, e.message, e.code)
         val maxAttempts = if (e.code == 429) RetryPolicy.FREE_RATE_RETRIES else RetryPolicy.MAX_RETRIES
         if (!canRetry || attempt > maxAttempts) {
@@ -327,8 +441,27 @@ class KiloFreeProvider @Inject constructor(
           if (e.code == 429) RetryPolicy.freeRateDelayMs(attempt, e.retryAfterSeconds)
           else RetryPolicy.delayMs(attempt),
         )
+      } catch (e: TimeoutException) {
+        parser.clear()
+        if (emittedAny || attempt > RetryPolicy.MAX_RETRIES) {
+          throw AppError.Network(message = e.message ?: "Kilo Free không gửi dữ liệu mới quá lâu.", cause = e)
+        }
+        delay(RetryPolicy.delayMs(attempt))
+      } catch (e: IOException) {
+        parser.clear()
+        val canRetry = !emittedAny && RetryPolicy.isRetryable(e, e.message)
+        if (!canRetry || attempt > RetryPolicy.MAX_RETRIES) {
+          throw e
+        }
+        delay(RetryPolicy.delayMs(attempt))
       }
     }
+  }
+
+  private fun isMaxTokensRejected(message: String): Boolean {
+    val lower = message.lowercase()
+    return ("max_tokens" in lower || "max_completion_tokens" in lower || "max_output_tokens" in lower) &&
+      ("exceed" in lower || "maximum" in lower || "too large" in lower || "must be" in lower || "invalid" in lower || "limit" in lower)
   }
 
   internal fun buildRequestBody(request: LlmRequest, modelId: String): JsonObject = buildJsonObject {
@@ -347,7 +480,7 @@ class KiloFreeProvider @Inject constructor(
     val systemNotes = normalized
       .filter { it.role == LlmRole.SYSTEM && it.text.isNotBlank() }
       .map { it.text.trim() }
-    val fullSystemPrompt = if (systemNotes.isEmpty()) {
+    val baseSystemPrompt = if (systemNotes.isEmpty()) {
       request.systemPrompt
     } else {
       buildString {
@@ -355,6 +488,14 @@ class KiloFreeProvider @Inject constructor(
         append("[Notes recorded earlier in this conversation]\n")
         append(systemNotes.joinToString("\n\n"))
       }
+    }
+    val fullSystemPrompt = if (request.disableThinking) {
+      buildString {
+        if (baseSystemPrompt.isNotBlank()) append(baseSystemPrompt.trimEnd()).append("\n\n")
+        append("[Direct Answer Mode] Do not write long chain-of-thought reasoning. Output the final answer directly and concisely right away.")
+      }
+    } else {
+      baseSystemPrompt
     }
     val history = ToolOutputPruner.pruneForHistory(
       normalized.filter { it.role != LlmRole.SYSTEM },

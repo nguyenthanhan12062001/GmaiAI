@@ -23,12 +23,16 @@ import com.nexo.mailai.core.common.safeId
 import com.nexo.mailai.core.model.AiModelInfo
 import com.nexo.mailai.core.model.AiProviderId
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -40,14 +44,19 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.security.MessageDigest
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 import javax.inject.Singleton
 
 private const val TAG = "GeminiAiLogicProvider"
 const val GEMINI_PRIMARY_MODEL = "gemini-4-hydrogen"
 const val GEMINI_FALLBACK_MODEL = "gemini-3.5-flash-lite"
-private const val PRIMARY_TIMEOUT_MS = 25_000L
-private const val FALLBACK_TIMEOUT_MS = 35_000L
+private const val PRIMARY_IDLE_TIMEOUT_MS = 25_000L
+private const val PRIMARY_THINKING_ONLY_TIMEOUT_MS = 25_000L
+private const val FALLBACK_IDLE_TIMEOUT_MS = 35_000L
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -170,19 +179,24 @@ class GeminiAiLogicProvider @Inject constructor(
 
     var emittedAnyOutput = false
     try {
-      withTimeout(PRIMARY_TIMEOUT_MS) {
+      runStreamWithIdleTimeout(
+        idleTimeoutMs = PRIMARY_IDLE_TIMEOUT_MS,
+        thinkingOnlyTimeoutMs = PRIMARY_THINKING_ONLY_TIMEOUT_MS,
+      ) { onChunkActivity, onVisibleOutput ->
         streamFromModel(primaryModel, primaryContents) { event ->
+          onChunkActivity()
           if (event is StreamEvent.TextDelta || event is StreamEvent.ToolCallComplete) {
             emittedAnyOutput = true
+            onVisibleOutput()
           }
           emit(event)
         }
       }
       return@flow
-    } catch (e: TimeoutCancellationException) {
+    } catch (e: TimeoutException) {
       currentCoroutineContext().ensureActive()
       if (!canFailover || emittedAnyOutput) throw e
-      Log.w(TAG, "Primary model $primaryId timed out after ${PRIMARY_TIMEOUT_MS}ms; failing over", e)
+      Log.w(TAG, "Primary model $primaryId stalled/timed out before visible output; failing over", e)
       emit(StreamEvent.ModelSwitched(primaryId, GEMINI_FALLBACK_MODEL, "Quá thời gian phản hồi"))
     } catch (e: CancellationException) {
       throw e
@@ -197,8 +211,17 @@ class GeminiAiLogicProvider @Inject constructor(
 
     // Re-build contents bound to GEMINI_FALLBACK_MODEL so thoughtSignatures from primaryId are not replayed across models.
     val fallbackContents = buildContents(nonSystemMessages, GEMINI_FALLBACK_MODEL)
-    withTimeout(FALLBACK_TIMEOUT_MS) {
-      streamFromModel(fallbackModel, fallbackContents) { event -> emit(event) }
+    runStreamWithIdleTimeout(
+      idleTimeoutMs = FALLBACK_IDLE_TIMEOUT_MS,
+      thinkingOnlyTimeoutMs = null,
+    ) { onChunkActivity, onVisibleOutput ->
+      streamFromModel(fallbackModel, fallbackContents) { event ->
+        onChunkActivity()
+        if (event is StreamEvent.TextDelta || event is StreamEvent.ToolCallComplete) {
+          onVisibleOutput()
+        }
+        emit(event)
+      }
     }
   }
 
@@ -208,13 +231,20 @@ class GeminiAiLogicProvider @Inject constructor(
     emitEvent: suspend (StreamEvent) -> Unit,
   ) {
     var lastUsage: LlmUsage? = null
+    var truncatedByMaxTokens = false
     model.generateContentStream(contents).collect { chunk ->
-      val candidateParts = chunk.candidates.firstOrNull()?.content?.parts.orEmpty()
+      val firstCandidate = chunk.candidates.firstOrNull()
+      if (firstCandidate?.finishReason?.toString()?.contains("MAX_TOKENS", ignoreCase = true) == true) {
+        truncatedByMaxTokens = true
+      }
+      val candidateParts = firstCandidate?.content?.parts.orEmpty()
       if (candidateParts.isNotEmpty()) {
         candidateParts.forEachIndexed { idx, part ->
           when (part) {
             is TextPart -> {
-              if (!part.isThought && part.text.isNotEmpty()) {
+              if (part.isThought) {
+                if (part.text.isNotEmpty()) emitEvent(StreamEvent.ReasoningDelta(part.text))
+              } else if (part.text.isNotEmpty()) {
                 emitEvent(StreamEvent.TextDelta(part.text))
               }
               if (part.text.isNotEmpty() || part.isThought || !part.thoughtSignature.isNullOrEmpty()) {
@@ -279,6 +309,9 @@ class GeminiAiLogicProvider @Inject constructor(
           reasoningTokens = thoughts,
         )
       }
+    }
+    if (truncatedByMaxTokens) {
+      emitEvent(StreamEvent.Truncated("length"))
     }
     lastUsage?.let { emitEvent(StreamEvent.Usage(it)) }
     emitEvent(StreamEvent.Done)
@@ -458,4 +491,59 @@ class GeminiAiLogicProvider @Inject constructor(
     }
     return false
   }
+}
+
+/**
+ * Watches a streaming call using chunk-inactivity and thinking-only thresholds instead of a
+ * hard wall-clock cap, so actively streaming long answers are never cut off mid-sentence.
+ */
+internal suspend fun runStreamWithIdleTimeout(
+  idleTimeoutMs: Long,
+  thinkingOnlyTimeoutMs: Long?,
+  pollIntervalMs: Long = 1_000L,
+  nowMs: () -> Long = { System.currentTimeMillis() },
+  block: suspend (onChunkActivity: () -> Unit, onVisibleOutput: () -> Unit) -> Unit,
+) {
+  val startMs = nowMs()
+  val lastChunkMs = AtomicLong(startMs)
+  val hasVisibleOutput = AtomicBoolean(false)
+  val timeoutError = AtomicReference<TimeoutException?>(null)
+  val workJob = AtomicReference<Job?>(null)
+
+  coroutineScope {
+    val watcher = launch {
+      while (isActive) {
+        delay(pollIntervalMs)
+        val now = nowMs()
+        if (now - lastChunkMs.get() >= idleTimeoutMs) {
+          timeoutError.set(TimeoutException("Mô hình không gửi dữ liệu mới quá ${idleTimeoutMs / 1000}s."))
+          workJob.get()?.cancel()
+          break
+        }
+        if (thinkingOnlyTimeoutMs != null && !hasVisibleOutput.get() && now - startMs >= thinkingOnlyTimeoutMs) {
+          timeoutError.set(TimeoutException("Mô hình suy luận quá ${thinkingOnlyTimeoutMs / 1000}s chưa xuất câu trả lời."))
+          workJob.get()?.cancel()
+          break
+        }
+      }
+    }
+
+    try {
+      workJob.set(
+        launch {
+          block(
+            { lastChunkMs.set(nowMs()) },
+            { hasVisibleOutput.set(true) },
+          )
+        },
+      )
+      workJob.get()?.join()
+    } catch (e: CancellationException) {
+      if (timeoutError.get() == null || !currentCoroutineContext().isActive) throw e
+    } finally {
+      watcher.cancel()
+    }
+  }
+
+  timeoutError.get()?.let { throw it }
 }

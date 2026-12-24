@@ -70,6 +70,7 @@ import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -91,6 +92,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -100,6 +102,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
@@ -162,16 +165,56 @@ fun ChatScreen(
     state.conversationUsageEvents.groupBy { it.turnId }
   }
 
-  val isNearBottom by remember {
+  val convKey = state.activeConversation?.id
+  val bottomTolerancePx = with(LocalDensity.current) { 32.dp.roundToPx() }
+  val isAtBottom by remember(bottomTolerancePx) {
     derivedStateOf {
-      val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-      val total = listState.layoutInfo.totalItemsCount
-      total <= 1 || lastVisible >= total - 2
+      val layout = listState.layoutInfo
+      val total = layout.totalItemsCount
+      if (total == 0) return@derivedStateOf true
+      if (!listState.canScrollForward) return@derivedStateOf true
+      val lastItem = layout.visibleItemsInfo.lastOrNull() ?: return@derivedStateOf false
+      lastItem.index == total - 1 &&
+        (lastItem.offset + lastItem.size) <= (layout.viewportEndOffset + bottomTolerancePx)
     }
   }
-  LaunchedEffect(displayMessages.size, state.streamingMessage?.content?.length) {
-    if (displayMessages.isNotEmpty() && isNearBottom) {
-      listState.animateScrollToItem(displayMessages.lastIndex)
+  var autoFollowBottom by remember(convKey) { mutableStateOf(true) }
+  var isProgrammaticScroll by remember(convKey) { mutableStateOf(false) }
+
+  LaunchedEffect(listState, convKey) {
+    snapshotFlow { listState.isScrollInProgress to isAtBottom }
+      .collect { (scrolling, atBottom) ->
+        if (scrolling && !isProgrammaticScroll && !atBottom) {
+          autoFollowBottom = false
+        } else if (atBottom && !autoFollowBottom && !scrolling) {
+          autoFollowBottom = true
+        }
+      }
+  }
+
+  val latestUserMessageId = remember(displayMessages) {
+    displayMessages.lastOrNull { it.role == MessageRole.USER }?.id
+  }
+  LaunchedEffect(latestUserMessageId) {
+    if (latestUserMessageId != null) {
+      autoFollowBottom = true
+    }
+  }
+
+  LaunchedEffect(
+    displayMessages.size,
+    state.streamingMessage?.content?.length,
+    state.streamingMessage?.reasoningContent?.isNotEmpty(),
+    state.streamingMessage?.steps?.size,
+    autoFollowBottom,
+  ) {
+    if (displayMessages.isNotEmpty() && autoFollowBottom && !listState.isScrollInProgress) {
+      isProgrammaticScroll = true
+      try {
+        listState.scrollToItem(displayMessages.lastIndex, Int.MAX_VALUE)
+      } finally {
+        isProgrammaticScroll = false
+      }
     }
   }
 
@@ -457,6 +500,9 @@ fun ChatScreen(
           onPickPrompt = { prompt -> onEvent(AssistantUiEvent.UpdateComposerText(prompt)) },
         )
       } else {
+        val lastUserIndex = remember(displayMessages) {
+          displayMessages.indexOfLast { it.role == MessageRole.USER }
+        }
         LazyColumn(
           state = listState,
           contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
@@ -468,11 +514,17 @@ fun ChatScreen(
             val followUps = remember(isLatestAssistant, msg.id, msg.content, state.activeAccount != null) {
               if (isLatestAssistant) FollowUpSuggester.suggest(msg, state.activeAccount != null) else emptyList()
             }
+            val isSendingUserMessage = isUserMessagePendingDelivery(
+              isUser = msg.role == MessageRole.USER,
+              isLatestUserMessage = idx == lastUserIndex,
+              state = state,
+            )
             ChatMessageBubble(
               message = msg,
               turnUsageRows = usageByTurn[msg.id].orEmpty().ifEmpty { fallbackUsageRowForMessage(msg) },
               showCacheBadge = state.showCacheBadge,
               isHighlighted = msg.id == highlightedMessageId,
+              isSendingUserMessage = isSendingUserMessage,
               accountId = state.activeAccount?.accountId ?: GUEST_ACCOUNT_ID,
               accountMemories = state.accountMemories,
               accountSignature = state.accountSignature,
@@ -514,7 +566,8 @@ fun ChatScreen(
               },
               onCopy = {
                 clipboard.setText(AnnotatedString(msg.content))
-                onEvent(AssistantUiEvent.NotifySnackbar("Đã sao chép phản hồi."))
+                val label = if (msg.role == MessageRole.USER) "Đã sao chép tin nhắn." else "Đã sao chép phản hồi."
+                onEvent(AssistantUiEvent.NotifySnackbar(label))
               },
               onEntityChipClick = { chip ->
                 when (chip.kind) {
@@ -535,7 +588,10 @@ fun ChatScreen(
               onTogglePin = { onEvent(AssistantUiEvent.TogglePinMessage(msg.id, !msg.isPinned)) },
               onFork = { onEvent(AssistantUiEvent.ForkConversation(msg.id)) },
               onExport = { exportTarget = listOf(msg) },
-              onFollowUpClick = { prompt -> onEvent(AssistantUiEvent.SendPromptDirectly(prompt)) },
+              onFollowUpClick = { prompt ->
+                autoFollowBottom = true
+                onEvent(AssistantUiEvent.SendPromptDirectly(prompt))
+              },
               onEdit = { editingMessage = msg; editDraft = msg.content },
               onReLogin = onRequestReLogin,
               onSwitchToGemini = { onEvent(AssistantUiEvent.SelectProvider(AiProviderId.GEMINI)) },
@@ -546,20 +602,29 @@ fun ChatScreen(
       }
 
       androidx.compose.animation.AnimatedVisibility(
-        visible = displayMessages.isNotEmpty() && !isNearBottom,
+        visible = displayMessages.isNotEmpty() && !isAtBottom,
         enter = fadeIn(),
         exit = fadeOut(),
         modifier = Modifier.align(Alignment.BottomEnd).padding(14.dp),
       ) {
         SmallFloatingActionButton(
           onClick = {
+            autoFollowBottom = true
             scope.launch {
-              if (displayMessages.isNotEmpty()) listState.animateScrollToItem(displayMessages.lastIndex)
+              if (displayMessages.isNotEmpty()) {
+                isProgrammaticScroll = true
+                try {
+                  listState.animateScrollToItem(displayMessages.lastIndex, Int.MAX_VALUE)
+                } finally {
+                  isProgrammaticScroll = false
+                }
+              }
             }
           },
           shape = CircleShape,
           containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
           contentColor = MaterialTheme.colorScheme.onSurface,
+          modifier = Modifier.testTag("scroll_to_bottom_button"),
         ) {
           Icon(Icons.Outlined.KeyboardArrowDown, contentDescription = "Cuộn xuống cuối")
         }
@@ -661,6 +726,7 @@ fun ChatScreen(
       },
       onImprove = { onEvent(AssistantUiEvent.ImprovePrompt) },
       onSend = { steer ->
+        autoFollowBottom = true
         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         onEvent(AssistantUiEvent.SendMessage(steerImmediately = steer))
       },
@@ -915,12 +981,28 @@ private fun CommandCenterEmptyState(
   }
 }
 
+internal fun isUserMessagePendingDelivery(
+  isUser: Boolean,
+  isLatestUserMessage: Boolean,
+  state: AssistantUiState,
+): Boolean {
+  if (!isUser || !isLatestUserMessage || !state.isRunning) return false
+  if (state.isSentToModel) return false
+  val streamMsg = state.streamingMessage ?: return true
+  val modelHasActivity = streamMsg.content.isNotBlank() ||
+    !streamMsg.reasoningContent.isNullOrBlank() ||
+    streamMsg.steps.isNotEmpty() ||
+    streamMsg.errorMessage != null
+  return !modelHasActivity
+}
+
 @Composable
 private fun ChatMessageBubble(
   message: ChatMessage,
   turnUsageRows: List<UsageEventRecord>,
   showCacheBadge: Boolean,
   isHighlighted: Boolean,
+  isSendingUserMessage: Boolean,
   accountId: String,
   accountMemories: List<AiMemoryItem>,
   accountSignature: String,
@@ -1023,8 +1105,57 @@ private fun ChatMessageBubble(
           color = MaterialTheme.colorScheme.onSurface,
         )
       }
-      Row {
-        IconButton(onClick = onEdit, modifier = Modifier.size(48.dp)) {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(4.dp),
+          modifier = Modifier.padding(end = 4.dp),
+        ) {
+          if (isSendingUserMessage) {
+            CircularProgressIndicator(
+              strokeWidth = 1.5.dp,
+              color = MaterialTheme.colorScheme.primary,
+              modifier = Modifier.size(10.dp),
+            )
+            Text(
+              text = "Đang gửi…",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.primary,
+              modifier = Modifier.testTag("user_status_sending"),
+            )
+          } else {
+            Icon(
+              imageVector = Icons.Outlined.Check,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+              modifier = Modifier.size(12.dp),
+            )
+            Text(
+              text = "Đã gửi",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+              modifier = Modifier.testTag("user_status_sent"),
+            )
+          }
+        }
+        IconButton(
+          onClick = { onCopy(); copied = true },
+          modifier = Modifier.size(48.dp).testTag("user_copy_button"),
+        ) {
+          Icon(
+            imageVector = if (copied) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
+            contentDescription = "Sao chép tin nhắn",
+            modifier = Modifier.size(16.dp).alpha(if (copied) 1f else 0.62f),
+            tint = if (copied) MailAiPalette.SuccessMint else MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+        IconButton(
+          onClick = onEdit,
+          modifier = Modifier.size(48.dp).testTag("user_edit_button"),
+        ) {
           Icon(
             Icons.Outlined.Edit,
             contentDescription = "Sửa câu hỏi",
@@ -1068,7 +1199,11 @@ private fun ChatMessageBubble(
 
     val reasoning = message.reasoningContent
     if (!reasoning.isNullOrBlank()) {
-      ReasoningBlock(reasoning = reasoning, isStreaming = message.isStreaming)
+      ReasoningBlock(
+        reasoning = reasoning,
+        isStreaming = message.isStreaming,
+        hasAnswerContent = message.content.isNotBlank(),
+      )
     }
 
     if (message.steps.isNotEmpty()) {
@@ -1087,6 +1222,7 @@ private fun ChatMessageBubble(
         markdown = message.content,
         isStreaming = message.isStreaming,
         webSources = message.webSources,
+        messageKey = message.id,
         onCitationClick = { idx -> highlightedCitation = idx },
         onLinkError = onNotify,
         modifier = Modifier.fillMaxWidth(),

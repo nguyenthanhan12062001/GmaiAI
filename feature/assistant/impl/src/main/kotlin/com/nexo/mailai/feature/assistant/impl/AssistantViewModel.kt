@@ -47,6 +47,7 @@ data class AssistantUiState(
   val queuedMessages: List<QueuedUserMessage> = emptyList(),
   val streamingMessage: ChatMessage? = null,
   val isRunning: Boolean = false,
+  val isSentToModel: Boolean = false,
   val stallNotice: String? = null,
   val composerText: String = "",
   val drawerSearchQuery: String = "",
@@ -249,6 +250,7 @@ class AssistantViewModel @Inject constructor(
           _uiState.update {
             it.copy(
               isRunning = run?.isRunning == true,
+              isSentToModel = run?.isSentToModel == true,
               stallNotice = run?.stallNotice,
               streamingMessage = run?.streamingMessage,
             )

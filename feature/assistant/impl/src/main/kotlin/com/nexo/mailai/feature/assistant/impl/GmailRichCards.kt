@@ -102,33 +102,62 @@ fun ThinkingSkeletonShimmer(modifier: Modifier = Modifier) {
   }
 }
 
-/** Compact collapsible reasoning/thinking block for models emitting reasoning_content (e.g., Kilo/Nemotron/DeepSeek). */
+/** Compact collapsible reasoning/thinking block for models emitting reasoning_content (e.g., Kilo/Nemotron/DeepSeek/Gemini). */
 @Composable
 fun ReasoningBlock(
   reasoning: String,
   isStreaming: Boolean,
+  hasAnswerContent: Boolean = true,
   modifier: Modifier = Modifier,
 ) {
   if (reasoning.isBlank()) return
   var expanded by remember { mutableStateOf(false) }
+  val livePreview = remember(reasoning, isStreaming, hasAnswerContent, expanded) {
+    if (!expanded && isStreaming && !hasAnswerContent) {
+      reasoning.trim()
+        .lineSequence()
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .toList()
+        .takeLast(2)
+        .joinToString(" · ")
+        .takeLast(180)
+    } else {
+      ""
+    }
+  }
   Surface(
     shape = MailAiChatShapes.Callout,
     color = MaterialTheme.colorScheme.surfaceContainerLow,
     border = BorderStroke(MailAiChatShapes.HairlineWidth, MaterialTheme.colorScheme.outlineVariant.copy(alpha = MailAiChatShapes.SoftBorderAlpha)),
     onClick = { expanded = !expanded },
-    modifier = modifier.fillMaxWidth(),
+    modifier = modifier.fillMaxWidth().testTag("reasoning_block"),
   ) {
     Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
       Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
         Icon(Icons.Outlined.Psychology, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
         Spacer(Modifier.width(6.dp))
         Text(
-          text = if (isStreaming) "Đang suy luận…" else "Đã suy nghĩ…",
+          text = when {
+            isStreaming && !hasAnswerContent -> "Đang suy luận… (${reasoning.length} ký tự)"
+            isStreaming -> "Đang suy luận…"
+            else -> "Đã suy nghĩ…"
+          },
           style = MaterialTheme.typography.labelMedium,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
           modifier = Modifier.weight(1f),
         )
-        Icon(if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, contentDescription = null, modifier = Modifier.size(16.dp))
+        Icon(if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, contentDescription = "Mở rộng hoặc thu gọn suy luận", modifier = Modifier.size(16.dp))
+      }
+      if (livePreview.isNotBlank()) {
+        Text(
+          text = livePreview,
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.padding(top = 4.dp),
+        )
       }
       AnimatedVisibility(visible = expanded) {
         Text(

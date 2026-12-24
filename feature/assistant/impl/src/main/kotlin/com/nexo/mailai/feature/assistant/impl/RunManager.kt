@@ -33,26 +33,35 @@ import com.nexo.mailai.feature.compose.api.ComposeRepository
 import com.nexo.mailai.feature.thread.api.ThreadRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 import javax.inject.Singleton
 
 data class ActiveRunState(
   val conversationId: String,
   val isRunning: Boolean = false,
+  val isSentToModel: Boolean = false,
   val stallNotice: String? = null,
   val streamingMessage: ChatMessage? = null,
   val toolDetailCache: Map<String, String> = emptyMap(),
@@ -82,6 +91,7 @@ class RunManager @Inject constructor(
 
   private val scope = CoroutineScope(SupervisorJob() + dispatchers.io)
   private val activeJobs = ConcurrentHashMap<String, Job>()
+  private val userStoppedConversations = ConcurrentHashMap.newKeySet<String>()
   private val _runs = MutableStateFlow<Map<String, ActiveRunState>>(emptyMap())
   val runs: StateFlow<Map<String, ActiveRunState>> = _runs.asStateFlow()
 
@@ -355,6 +365,7 @@ class RunManager @Inject constructor(
   fun requestToolDetail(conversationId: String, stepId: String): String? = fullToolOutputs[stepId]
 
   fun stopRun(conversationId: String) {
+    userStoppedConversations.add(conversationId)
     activeJobs.remove(conversationId)?.cancel()
     _runs.value = _runs.value - conversationId
     scope.launch { updateTaskStateAny(conversationId, "idle", null) }
@@ -649,23 +660,50 @@ class RunManager @Inject constructor(
     isResume: Boolean = false,
   ) {
     activeJobs.remove(conversationId)?.cancel()
-    val job = scope.launch {
+    userStoppedConversations.remove(conversationId)
+    val job = scope.launch(start = CoroutineStart.LAZY) {
       try {
         executeTurnInternal(conversationId, accountId, userText, appendUserMessage, isResume)
       } catch (_: CancellationException) {
         // Respect stop/steer cancellation cleanly.
+      } catch (t: Throwable) {
+        withContext(NonCancellable) {
+          runCatching {
+            saveMessageAny(
+              accountId,
+              ChatMessage(
+                id = safeId("err_${System.nanoTime()}"),
+                conversationId = conversationId,
+                role = MessageRole.ASSISTANT,
+                content = "",
+                createdAtMs = System.currentTimeMillis(),
+                errorTitle = "Lỗi xử lý AI",
+                errorMessage = t.message?.takeIf { it.isNotBlank() }
+                  ?: t::class.simpleName
+                  ?: "Không thể hoàn tất phản hồi AI.",
+              ),
+            )
+            updateTaskStateAny(conversationId, "interrupted", t.message)
+          }
+        }
       } finally {
-        activeJobs.remove(conversationId)
-        _runs.value = _runs.value - conversationId
-        // Drain queued user message if present.
-        val queued = repository.observeQueued(conversationId).firstOrNull().orEmpty().firstOrNull()
-        if (queued != null) {
-          repository.dequeueMessage(queued.id)
-          startTurn(conversationId, accountId, queued.text)
+        val currentJob = coroutineContext[Job]
+        val removed = currentJob != null && activeJobs.remove(conversationId, currentJob)
+        if (removed) {
+          _runs.value = _runs.value - conversationId
+          if (!userStoppedConversations.remove(conversationId)) {
+            // Drain queued user message if present.
+            val queued = repository.observeQueued(conversationId).firstOrNull().orEmpty().firstOrNull()
+            if (queued != null) {
+              repository.dequeueMessage(queued.id)
+              startTurn(conversationId, accountId, queued.text)
+            }
+          }
         }
       }
     }
     activeJobs[conversationId] = job
+    job.start()
   }
 
   private suspend fun executeTurnInternal(
@@ -699,12 +737,6 @@ class RunManager @Inject constructor(
       )
     }
 
-    // Auto-generate conversation title from first prompt.
-    if (!isIncog && (conv.title == "Cuộc trò chuyện mới" || conv.title.isBlank())) {
-      val autoTitle = userText.replace("\n", " ").trim().take(48).ifBlank { "Hội thoại MailAI" }
-      repository.renameConversation(conversationId, autoTitle)
-    }
-
     // Always follow global UserPreferencesDataSource so Settings & Chat stay strictly in sync.
     var activeProviderId = currentPrefs.aiProvider
     var effectiveModel = if (activeProviderId == AiProviderId.KILO_FREE) {
@@ -713,115 +745,6 @@ class RunManager @Inject constructor(
       GEMINI_PRIMARY_MODEL
     }
     var provider = providerFor(activeProviderId)
-
-    val allMessages = loadMessagesAny(conversationId)
-    val recoveryLedger = if (isResume) RecoveryLedger.fromConversationHistory(allMessages) else RecoveryLedger.EMPTY
-    var compactSummary = conv.compactSummary
-    var modelHistoryMessages = if (!isIncog && HistoryCompactor.shouldCompact(allMessages)) {
-      val (older, recent) = HistoryCompactor.recentWindow(allMessages)
-      compactSummary = LlmHistoryCompactor.summarizeWithLlm(provider, effectiveModel, older, compactSummary)
-      repository.saveCompactSummary(conversationId, compactSummary)
-      recent
-    } else {
-      allMessages
-    }
-
-    val effectiveLimit = ContextOverflow.effectiveLimit(
-      reportedLimit = null,
-      configuredAutoCompact = currentPrefs.autoCompactTokens,
-      fallbackLimit = 32_000,
-    )
-    val useMemory = !isIncog && currentPrefs.memoryEnabled && conv.useMemory
-    val memorySelection = if (useMemory) {
-      val allMem = repository.getMemoriesList(accountId)
-      val budget = MemoryPromptBuilder.budgetFor(effectiveLimit)
-      val sel = MemoryPromptBuilder.selectWithOverflow(allMem, userText, maxChars = budget)
-      // Count memory use ONCE per user query and ONLY for entries that genuinely matched query terms.
-      if (!isResume) {
-        MemoryPromptBuilder.matchedIdsForQuery(sel.picked, userText).forEach { id ->
-          repository.touchMemoryUsed(id)
-        }
-      }
-      sel
-    } else {
-      MemoryPromptBuilder.PromptSelection(emptyList(), 0)
-    }
-    val memories = memorySelection.picked
-    val memoryOverflowCount = memorySelection.overflowCount
-    val activeReminders = repository.getActiveReminders(accountId)
-    val remindersSection = if (activeReminders.isEmpty()) "" else buildString {
-      appendLine("## Active User Reminders")
-      activeReminders.take(10).forEach { r ->
-        appendLine("- id=${r.id}: ${ReminderTime.describe(r.triggerAtMs, r.repeat)} — \"${r.text}\"")
-      }
-    }.trim()
-
-    val persona = runCatching { json.decodeFromString<AiPersona>(conv.personaSnapshotJson) }
-      .getOrDefault(AiPersona.BUILT_INS.firstOrNull { it.id == conv.personaId } ?: AiPersona.DEFAULT)
-
-    val attachedContext = if (!hasGmailAccount) null else conv.attachedThreadId?.let { tid ->
-      threadRepository.getThreadDetail(accountId, tid).getOrNull()?.let { d ->
-        buildString {
-          appendLine("Tiêu đề: ${d.subject}")
-          d.messages.takeLast(4).forEach { m ->
-            appendLine("Từ: ${m.fromName} <${m.fromEmail}>")
-            if (MailSafetyGuards.isReplyToMismatch(m.fromEmail, m.replyToEmail)) {
-              appendLine("[WARNING: Reply-To=${m.replyToEmail} != From=${m.fromEmail}]")
-            }
-            appendLine(m.plainText.ifBlank { EmailTextSanitizer.toCleanPlainText(m.htmlBody.orEmpty(), 2_000) }.take(1_800))
-          }
-        }
-      }
-    }
-
-    val searchDepth = currentPrefs.searchDepth
-    val searchBudget = searchDepth.maxSources?.let {
-      SearchSourceBudget(it, researchReadLimit(searchDepth), researchReadMinimum(searchDepth))
-    }
-    val webSearchNote = webTools.configurationPromptNote()
-    val allTools = toolExecutor.toolSchemas(useMemory, searchDepth, hasGmailAccount)
-    val loadedToolNames = linkedSetOf<String>()
-    val routingDecision = SmartContextRouter.classify(
-      rawQuery = userText,
-      hasGmail = hasGmailAccount,
-      hasAttachedThread = !attachedContext.isNullOrBlank(),
-    )
-    var roundsWithoutTodoUpdate = 0
-
-    fun currentToolSplit(): DeferredTools.Split = DeferredTools.split(
-      allTools = allTools,
-      hasGmailAccount = hasGmailAccount,
-      loadedInOrder = loadedToolNames.toList(),
-      deferEnabled = currentPrefs.deferTools,
-    )
-
-    fun buildStaticSystemPrompt(split: DeferredTools.Split): String = HarnessEnvironmentPrompt.buildStaticSystemPrompt(
-      modelIdentity = "${activeProviderId.displayName} / $effectiveModel",
-      activeAccountEmail = accountEmail,
-      persona = persona,
-      tools = split.attached,
-      memories = memories,
-      useMemory = useMemory,
-      webSearchNote = webSearchNote,
-      searchDepth = searchDepth,
-      hasGmailAccount = hasGmailAccount,
-      customAboutMe = if (isIncog) "" else currentPrefs.customAboutMe,
-      customResponseStyle = if (isIncog) "" else currentPrefs.customResponseStyle,
-      includeToolList = false,
-      deferredToolsIndex = DeferredTools.index(split.deferred),
-      memoryOverflowCount = memoryOverflowCount,
-    )
-
-    fun buildDynamicContextBlock(): String = HarnessEnvironmentPrompt.buildDynamicContextBlock(
-      attachedThreadContext = attachedContext,
-      compactSummary = compactSummary,
-      todoSection = TodoPrompt.format(
-        todos = if (todoStore.owner.value == conversationId) todoStore.todos.value else emptyList(),
-        roundsWithoutUpdate = roundsWithoutTodoUpdate,
-      ),
-      remindersSection = remindersSection,
-      routingHintSection = routingDecision.toPromptSection(),
-    )
 
     val liveMessageId = safeId("a_${System.nanoTime()}")
     val mdTracker = MarkdownStreamTracker()
@@ -841,25 +764,13 @@ class RunManager @Inject constructor(
     val deterministicFailures = mutableSetOf<String>()
     var activeModelLabel = effectiveModel
     var providerError: Throwable? = null
-    var lastActivityMs = System.currentTimeMillis()
-    var watchdogPaused = false
-    var answerNudges = 0
-
-    val llmMessages = modelHistoryMessages
-      .filter { !it.isSystemNotice }
-      .map { msg ->
-        val matchingModel = msg.role == MessageRole.ASSISTANT && msg.modelId == effectiveModel
-        LlmMessage(
-          role = if (msg.role == MessageRole.USER) LlmRole.USER else LlmRole.ASSISTANT,
-          text = msg.content,
-          sourceProvider = if (matchingModel) conv.providerId else null,
-          sourceModelId = if (matchingModel) msg.modelId else null,
-        )
-      }
-      .toMutableList()
-    if (isResume) {
-      llmMessages.add(LlmMessage(LlmRole.USER, userText))
-    }
+    val lastActivityMsRef = AtomicLong(System.currentTimeMillis())
+    val watchdogPausedRef = AtomicBoolean(false)
+    val sentToModelRef = AtomicBoolean(false)
+    var answerContinuations = 0
+    var disableThinkingNextRound = false
+    var compactSummary = conv.compactSummary
+    var effectiveTitle = conv.title
 
     fun currentStreamingMessage(done: Boolean = false): ChatMessage = run {
       val distinctCitations = citations.distinctBy { it.threadId }
@@ -868,6 +779,9 @@ class RunManager @Inject constructor(
         if (distinctCitations.isNotEmpty()) add("${distinctCitations.size} thư")
         if (distinctWeb.isNotEmpty()) add("${distinctWeb.size} nguồn web")
       }.takeIf { it.isNotEmpty() }?.joinToString(" · ")?.let { "Đã tham chiếu $it" }
+      val resolvedErrorMessage = providerError?.let { err ->
+        err.message?.takeIf { it.isNotBlank() } ?: err::class.simpleName ?: "Không thể hoàn tất phản hồi AI."
+      }
       return@run ChatMessage(
         id = liveMessageId,
         conversationId = conversationId,
@@ -884,8 +798,9 @@ class RunManager @Inject constructor(
         webSources = distinctWeb,
         errorTitle = if (providerError is AppError.QuotaExhausted) "Hết hạn mức miễn phí"
         else if (providerError?.isAuthError() == true) "Phiên đăng nhập hết hạn"
+        else if (providerError != null && mdTracker.finalRaw().isBlank() && reasoningBuf.isNotBlank()) "Phản hồi chưa hoàn tất"
         else if (providerError != null) "Lỗi xử lý AI" else null,
-        errorMessage = providerError?.message,
+        errorMessage = resolvedErrorMessage,
         isAuthError = providerError?.isAuthError() == true,
         isQuotaExhausted = providerError is AppError.QuotaExhausted,
         providerLabel = activeProviderId.displayName,
@@ -904,58 +819,203 @@ class RunManager @Inject constructor(
     fun emitSoon(force: Boolean = false) {
       val now = System.currentTimeMillis()
       val prev = lastEmitMs[conversationId] ?: 0L
-      if (force || now - prev >= 80L) {
+      val len = mdTracker.currentLength
+      val intervalMs = when {
+        len >= 4_000 -> 260L
+        len >= 1_500 -> 180L
+        else -> 80L
+      }
+      if (force || now - prev >= intervalMs) {
         lastEmitMs[conversationId] = now
         val cur = _runs.value[conversationId] ?: ActiveRunState(conversationId, isRunning = true)
-        _runs.value = _runs.value + (conversationId to cur.copy(isRunning = true, streamingMessage = currentStreamingMessage()))
+        _runs.value = _runs.value + (
+          conversationId to cur.copy(
+            isRunning = true,
+            isSentToModel = sentToModelRef.get(),
+            streamingMessage = currentStreamingMessage(),
+          )
+        )
       }
     }
 
+    // Emit running state immediately so UI shows shimmer + Stop before history compaction begins.
     emitSoon(force = true)
 
-    // Stall watchdog: notice at ~20s, timeout at ~90s, paused during Gmail tool execution / approval wait.
     val noticeMs = currentPrefs.stallNoticeSeconds * 1_000L
     val timeoutMs = currentPrefs.stallTimeoutSeconds * 1_000L
-    val watchdog = scope.launch {
-      while (true) {
-        delay(2_000L)
-        if (watchdogPaused) {
-          lastActivityMs = System.currentTimeMillis()
-          continue
-        }
-        val idle = System.currentTimeMillis() - lastActivityMs
-        if (idle >= timeoutMs) {
-          providerError = AppError.Network(message = "Phản hồi AI bị treo quá ${currentPrefs.stallTimeoutSeconds}s. Bạn có thể thử lại hoặc đổi mô hình.")
-          activeJobs[conversationId]?.cancel()
-          break
-        } else if (idle >= noticeMs) {
-          val notice = if (activeProviderId == AiProviderId.KILO_FREE) {
-            "Kilo đang phản hồi chậm (${idle / 1000}s) — Thử Gemini?"
-          } else {
-            "Đang chờ mô hình phản hồi (${idle / 1000}s)…"
-          }
-          val cur = _runs.value[conversationId] ?: ActiveRunState(conversationId, isRunning = true)
-          _runs.value = _runs.value + (conversationId to cur.copy(stallNotice = notice))
-        }
-      }
-    }
-
-    val maxRounds = when (searchDepth) {
+    val maxRounds = when (searchDepth(currentPrefs)) {
       SearchDepth.DEEP -> 10
       SearchDepth.DEEP_RESEARCH -> 12
       else -> 8
     }
 
-    try {
+    val outcome = executeWithStallWatchdog(
+      watchdogScope = scope,
+      timeoutMs = timeoutMs,
+      noticeMs = noticeMs,
+      isPaused = { watchdogPausedRef.get() },
+      lastActivityMs = { lastActivityMsRef.get() },
+      resetActivityMs = { lastActivityMsRef.set(System.currentTimeMillis()) },
+      onNotice = { idle ->
+        val notice = if (activeProviderId == AiProviderId.KILO_FREE) {
+          "Kilo đang phản hồi chậm (${idle / 1000}s) — Thử Gemini?"
+        } else {
+          "Đang chờ mô hình phản hồi (${idle / 1000}s)…"
+        }
+        val cur = _runs.value[conversationId] ?: ActiveRunState(conversationId, isRunning = true)
+        _runs.value = _runs.value + (conversationId to cur.copy(stallNotice = notice))
+      },
+      timeoutErrorFactory = {
+        AppError.Network(
+          message = "Phản hồi AI bị treo quá ${currentPrefs.stallTimeoutSeconds}s. Bạn có thể thử lại hoặc đổi mô hình.",
+        )
+      },
+    ) {
+      // Auto-generate conversation title from first prompt.
+      if (!isIncog && (conv.title == "Cuộc trò chuyện mới" || conv.title.isBlank())) {
+        val autoTitle = userText.replace("\n", " ").trim().take(48).ifBlank { "Hội thoại MailAI" }
+        effectiveTitle = autoTitle
+        repository.renameConversation(conversationId, autoTitle)
+      }
+
+      val allMessages = loadMessagesAny(conversationId)
+      val recoveryLedger = if (isResume) RecoveryLedger.fromConversationHistory(allMessages) else RecoveryLedger.EMPTY
+      lastActivityMsRef.set(System.currentTimeMillis())
+      val modelHistoryMessages = if (!isIncog && HistoryCompactor.shouldCompact(allMessages)) {
+        val (older, recent) = HistoryCompactor.recentWindow(allMessages)
+        val newSummary = LlmHistoryCompactor.summarizeWithLlm(provider, effectiveModel, older, compactSummary)
+        compactSummary = newSummary
+        repository.saveCompactSummary(conversationId, newSummary)
+        lastActivityMsRef.set(System.currentTimeMillis())
+        recent
+      } else {
+        allMessages
+      }
+
+      val effectiveLimit = ContextOverflow.effectiveLimit(
+        reportedLimit = if (activeProviderId == AiProviderId.KILO_FREE) kiloProvider.contextWindowFor(effectiveModel) else null,
+        configuredAutoCompact = currentPrefs.autoCompactTokens,
+        fallbackLimit = 32_000,
+      )
+      val useMemory = !isIncog && currentPrefs.memoryEnabled && conv.useMemory
+      val memorySelection = if (useMemory) {
+        val allMem = repository.getMemoriesList(accountId)
+        val budget = MemoryPromptBuilder.budgetFor(effectiveLimit)
+        val sel = MemoryPromptBuilder.selectWithOverflow(allMem, userText, maxChars = budget)
+        if (!isResume) {
+          MemoryPromptBuilder.matchedIdsForQuery(sel.picked, userText).forEach { id ->
+            repository.touchMemoryUsed(id)
+          }
+        }
+        sel
+      } else {
+        MemoryPromptBuilder.PromptSelection(emptyList(), 0)
+      }
+      val memories = memorySelection.picked
+      val memoryOverflowCount = memorySelection.overflowCount
+      val activeReminders = repository.getActiveReminders(accountId)
+      val remindersSection = if (activeReminders.isEmpty()) "" else buildString {
+        appendLine("## Active User Reminders")
+        activeReminders.take(10).forEach { r ->
+          appendLine("- id=${r.id}: ${ReminderTime.describe(r.triggerAtMs, r.repeat)} — \"${r.text}\"")
+        }
+      }.trim()
+
+      val persona = runCatching { json.decodeFromString<AiPersona>(conv.personaSnapshotJson) }
+        .getOrDefault(AiPersona.BUILT_INS.firstOrNull { it.id == conv.personaId } ?: AiPersona.DEFAULT)
+
+      val attachedContext = if (!hasGmailAccount) null else conv.attachedThreadId?.let { tid ->
+        threadRepository.getThreadDetail(accountId, tid).getOrNull()?.let { d ->
+          buildString {
+            appendLine("Tiêu đề: ${d.subject}")
+            d.messages.takeLast(4).forEach { m ->
+              appendLine("Từ: ${m.fromName} <${m.fromEmail}>")
+              if (MailSafetyGuards.isReplyToMismatch(m.fromEmail, m.replyToEmail)) {
+                appendLine("[WARNING: Reply-To=${m.replyToEmail} != From=${m.fromEmail}]")
+              }
+              appendLine(m.plainText.ifBlank { EmailTextSanitizer.toCleanPlainText(m.htmlBody.orEmpty(), 2_000) }.take(1_800))
+            }
+          }
+        }
+      }
+
+      val searchDepth = currentPrefs.searchDepth
+      val searchBudget = searchDepth.maxSources?.let {
+        SearchSourceBudget(it, researchReadLimit(searchDepth), researchReadMinimum(searchDepth))
+      }
+      val webSearchNote = webTools.configurationPromptNote()
+      val allTools = toolExecutor.toolSchemas(useMemory, searchDepth, hasGmailAccount)
+      val loadedToolNames = linkedSetOf<String>()
+      val routingDecision = SmartContextRouter.classify(
+        rawQuery = userText,
+        hasGmail = hasGmailAccount,
+        hasAttachedThread = !attachedContext.isNullOrBlank(),
+      )
+      var roundsWithoutTodoUpdate = 0
+
+      fun currentToolSplit(): DeferredTools.Split = DeferredTools.split(
+        allTools = allTools,
+        hasGmailAccount = hasGmailAccount,
+        loadedInOrder = loadedToolNames.toList(),
+        deferEnabled = currentPrefs.deferTools,
+      )
+
+      fun buildStaticSystemPrompt(split: DeferredTools.Split): String = HarnessEnvironmentPrompt.buildStaticSystemPrompt(
+        modelIdentity = "${activeProviderId.displayName} / $effectiveModel",
+        activeAccountEmail = accountEmail,
+        persona = persona,
+        tools = split.attached,
+        memories = memories,
+        useMemory = useMemory,
+        webSearchNote = webSearchNote,
+        searchDepth = searchDepth,
+        hasGmailAccount = hasGmailAccount,
+        customAboutMe = if (isIncog) "" else currentPrefs.customAboutMe,
+        customResponseStyle = if (isIncog) "" else currentPrefs.customResponseStyle,
+        includeToolList = false,
+        deferredToolsIndex = DeferredTools.index(split.deferred),
+        memoryOverflowCount = memoryOverflowCount,
+      )
+
+      fun buildDynamicContextBlock(): String = HarnessEnvironmentPrompt.buildDynamicContextBlock(
+        attachedThreadContext = attachedContext,
+        compactSummary = compactSummary,
+        todoSection = TodoPrompt.format(
+          todos = if (todoStore.owner.value == conversationId) todoStore.todos.value else emptyList(),
+          roundsWithoutUpdate = roundsWithoutTodoUpdate,
+        ),
+        remindersSection = remindersSection,
+        routingHintSection = routingDecision.toPromptSection(),
+      )
+
+      val llmMessages = modelHistoryMessages
+        .filter { !it.isSystemNotice }
+        .map { msg ->
+          val matchingModel = msg.role == MessageRole.ASSISTANT && msg.modelId == effectiveModel
+          LlmMessage(
+            role = if (msg.role == MessageRole.USER) LlmRole.USER else LlmRole.ASSISTANT,
+            text = msg.content,
+            sourceProvider = if (matchingModel) conv.providerId else null,
+            sourceModelId = if (matchingModel) msg.modelId else null,
+          )
+        }
+        .toMutableList()
+      if (isResume) {
+        llmMessages.add(LlmMessage(LlmRole.USER, userText))
+      }
+
       var turnLoop = 0
       var didFallbackToKilo = false
       var overflowRecoveries = 0
       loadedToolNames.addAll(DeferredTools.loadedFromHistory(llmMessages))
+      lastActivityMsRef.set(System.currentTimeMillis())
       while (turnLoop < maxRounds) {
         turnLoop++
         val toolCalls = mutableListOf<LlmToolCall>()
         val providerParts = mutableListOf<ProviderTurnPart>()
         val roundText = StringBuilder()
+        val roundReasoning = StringBuilder()
+        var roundTruncated = false
 
         suspend fun runStreamOnce(targetProvider: LlmProvider, targetModel: String): Int {
           val split = currentToolSplit()
@@ -998,6 +1058,9 @@ class RunManager @Inject constructor(
             messages = messagesWithDynamic,
             cacheKey = conversationId,
           )
+          if (sentToModelRef.compareAndSet(false, true)) {
+            emitSoon(force = true)
+          }
           targetProvider.stream(
             LlmRequest(
               systemPrompt = staticPrompt,
@@ -1005,9 +1068,10 @@ class RunManager @Inject constructor(
               tools = split.attached,
               modelId = targetModel,
               cacheKey = conversationId,
+              disableThinking = disableThinkingNextRound,
             ),
           ).collect { ev ->
-            lastActivityMs = System.currentTimeMillis()
+            lastActivityMsRef.set(System.currentTimeMillis())
             when (ev) {
               is StreamEvent.TextDelta -> {
                 roundText.append(ev.delta)
@@ -1016,6 +1080,7 @@ class RunManager @Inject constructor(
               }
               is StreamEvent.ReasoningDelta -> {
                 reasoningBuf.append(ev.delta)
+                roundReasoning.append(ev.delta)
                 emitSoon()
               }
               is StreamEvent.ToolCallComplete -> {
@@ -1074,7 +1139,10 @@ class RunManager @Inject constructor(
                   ),
                 )
               }
-              StreamEvent.Done -> Unit
+              is StreamEvent.Truncated -> {
+                roundTruncated = true
+              }
+              StreamEvent.Done -> emitSoon(force = true)
             }
           }
           return rawEst
@@ -1103,6 +1171,8 @@ class RunManager @Inject constructor(
             toolCalls.clear()
             providerParts.clear()
             roundText.clear()
+            roundReasoning.clear()
+            roundTruncated = false
             runStreamOnce(provider, effectiveModel)
           } else {
             val canFallback = currentPrefs.autoFallbackToKilo &&
@@ -1130,6 +1200,8 @@ class RunManager @Inject constructor(
               toolCalls.clear()
               providerParts.clear()
               roundText.clear()
+              roundReasoning.clear()
+              roundTruncated = false
               runStreamOnce(provider, effectiveModel)
             } else {
               throw err
@@ -1138,14 +1210,27 @@ class RunManager @Inject constructor(
         }
 
         if (toolCalls.isEmpty()) {
-          if (roundText.toString().isBlank() && answerNudges < 1 && (steps.isNotEmpty() || llmMessages.lastOrNull()?.role == LlmRole.TOOL)) {
-            answerNudges++
-            llmMessages.add(
-              LlmMessage(
-                role = LlmRole.USER,
-                text = "Hãy trả lời ngắn gọn kết quả hoặc tóm tắt các bước vừa thực hiện cho người dùng.",
-              ),
-            )
+          val plan = TurnResponseRecovery.nextContinuation(
+            roundText = roundText.toString(),
+            roundReasoning = roundReasoning.toString(),
+            roundTruncated = roundTruncated,
+            hasPriorToolsOrToolResult = steps.isNotEmpty() || llmMessages.lastOrNull()?.role == LlmRole.TOOL,
+            continuationsUsed = answerContinuations,
+          )
+          if (plan != null) {
+            answerContinuations++
+            if (plan.disableThinking) disableThinkingNextRound = true
+            if (!plan.assistantPartialText.isNullOrBlank()) {
+              llmMessages.add(
+                LlmMessage(
+                  role = LlmRole.ASSISTANT,
+                  text = plan.assistantPartialText,
+                  sourceProvider = activeProviderId,
+                  sourceModelId = activeModelLabel,
+                ),
+              )
+            }
+            llmMessages.add(LlmMessage(role = LlmRole.USER, text = plan.nudgeUserPrompt))
             continue
           }
           break
@@ -1181,88 +1266,91 @@ class RunManager @Inject constructor(
           toolExecutor.schemaFor(call.name, useMemory, searchDepth, hasGmailAccount)?.isReadOnly == true
         }
 
-        watchdogPaused = true
+        watchdogPausedRef.set(true)
         val results = mutableListOf<Pair<LlmToolCall, ToolExecutionResult>>()
-        if (readCalls.isNotEmpty()) {
-          val parallelRes = coroutineScope {
-            readCalls.map { call ->
-              async {
-                val t0 = System.currentTimeMillis()
-                val title = toolExecutor.friendlyTitle(call.name, call.argumentsJson)
-                val runningStep = AgentStep(call.id, call.name, title, call.argumentsJson, status = StepStatus.RUNNING, startedAtMs = t0)
-                synchronized(steps) { steps.add(runningStep) }
-                emitSoon(force = true)
-                val exec = toolExecutor.executeOrRequestApproval(
-                  accountId = accountId,
-                  conversationId = conversationId,
-                  call = call,
-                  approved = false,
-                  useMemory = useMemory,
-                  ledger = recoveryLedger,
-                  searchDepth = searchDepth,
-                  searchBudget = searchBudget,
-                )
-                val doneStep = runningStep.copy(
-                  outputPreview = exec.previewForUi,
-                  detailPending = exec.fullOutput != null,
-                  errorMessage = if (exec.isError) exec.outputForModel else null,
-                  status = if (exec.isError) StepStatus.FAILED else StepStatus.SUCCESS,
-                  endedAtMs = System.currentTimeMillis(),
-                )
-                exec.fullOutput?.let { fullToolOutputs[call.id] = it }
-                synchronized(steps) {
-                  val idx = steps.indexOfFirst { it.id == call.id }
-                  if (idx >= 0) steps[idx] = doneStep
+        try {
+          if (readCalls.isNotEmpty()) {
+            val parallelRes = coroutineScope {
+              readCalls.map { call ->
+                async {
+                  val t0 = System.currentTimeMillis()
+                  val title = toolExecutor.friendlyTitle(call.name, call.argumentsJson)
+                  val runningStep = AgentStep(call.id, call.name, title, call.argumentsJson, status = StepStatus.RUNNING, startedAtMs = t0)
+                  synchronized(steps) { steps.add(runningStep) }
+                  emitSoon(force = true)
+                  val exec = toolExecutor.executeOrRequestApproval(
+                    accountId = accountId,
+                    conversationId = conversationId,
+                    call = call,
+                    approved = false,
+                    useMemory = useMemory,
+                    ledger = recoveryLedger,
+                    searchDepth = searchDepth,
+                    searchBudget = searchBudget,
+                  )
+                  val doneStep = runningStep.copy(
+                    outputPreview = exec.previewForUi,
+                    detailPending = exec.fullOutput != null,
+                    errorMessage = if (exec.isError) exec.outputForModel else null,
+                    status = if (exec.isError) StepStatus.FAILED else StepStatus.SUCCESS,
+                    endedAtMs = System.currentTimeMillis(),
+                  )
+                  exec.fullOutput?.let { fullToolOutputs[call.id] = it }
+                  synchronized(steps) {
+                    val idx = steps.indexOfFirst { it.id == call.id }
+                    if (idx >= 0) steps[idx] = doneStep
+                  }
+                  emitSoon(force = true)
+                  call to exec
                 }
-                emitSoon(force = true)
-                call to exec
-              }
-            }.awaitAll()
+              }.awaitAll()
+            }
+            results.addAll(parallelRes)
           }
-          results.addAll(parallelRes)
-        }
 
-        // Sequential execution for mutating/approval tools.
-        for (call in writeCalls) {
-          val t0 = System.currentTimeMillis()
-          val schema = toolExecutor.schemaFor(call.name, useMemory, searchDepth, hasGmailAccount)
-          val title = toolExecutor.friendlyTitle(call.name, call.argumentsJson)
-          val exec = toolExecutor.executeOrRequestApproval(
-            accountId = accountId,
-            conversationId = conversationId,
-            call = call,
-            approved = false,
-            useMemory = useMemory,
-            ledger = recoveryLedger,
-            searchDepth = searchDepth,
-            searchBudget = searchBudget,
-          )
-          val stepStatus = when {
-            exec.pendingAction != null -> StepStatus.AWAITING_APPROVAL
-            exec.isError -> StepStatus.FAILED
-            else -> StepStatus.SUCCESS
+          // Sequential execution for mutating/approval tools.
+          for (call in writeCalls) {
+            val t0 = System.currentTimeMillis()
+            val schema = toolExecutor.schemaFor(call.name, useMemory, searchDepth, hasGmailAccount)
+            val title = toolExecutor.friendlyTitle(call.name, call.argumentsJson)
+            val exec = toolExecutor.executeOrRequestApproval(
+              accountId = accountId,
+              conversationId = conversationId,
+              call = call,
+              approved = false,
+              useMemory = useMemory,
+              ledger = recoveryLedger,
+              searchDepth = searchDepth,
+              searchBudget = searchBudget,
+            )
+            val stepStatus = when {
+              exec.pendingAction != null -> StepStatus.AWAITING_APPROVAL
+              exec.isError -> StepStatus.FAILED
+              else -> StepStatus.SUCCESS
+            }
+            steps.add(
+              AgentStep(
+                id = call.id,
+                toolName = call.name,
+                title = title,
+                inputJson = call.argumentsJson,
+                outputPreview = exec.previewForUi,
+                detailPending = exec.fullOutput != null,
+                errorMessage = if (exec.isError) exec.outputForModel else null,
+                status = stepStatus,
+                tier = schema?.tier ?: com.nexo.mailai.core.model.ActionTier.LIGHT_WRITE,
+                startedAtMs = t0,
+                endedAtMs = System.currentTimeMillis(),
+              ),
+            )
+            exec.fullOutput?.let { fullToolOutputs[call.id] = it }
+            exec.pendingAction?.let { pendingActions.add(it) }
+            emitSoon(force = true)
+            results.add(call to exec)
           }
-          steps.add(
-            AgentStep(
-              id = call.id,
-              toolName = call.name,
-              title = title,
-              inputJson = call.argumentsJson,
-              outputPreview = exec.previewForUi,
-              detailPending = exec.fullOutput != null,
-              errorMessage = if (exec.isError) exec.outputForModel else null,
-              status = stepStatus,
-              tier = schema?.tier ?: com.nexo.mailai.core.model.ActionTier.LIGHT_WRITE,
-              startedAtMs = t0,
-              endedAtMs = System.currentTimeMillis(),
-            ),
-          )
-          exec.fullOutput?.let { fullToolOutputs[call.id] = it }
-          exec.pendingAction?.let { pendingActions.add(it) }
-          emitSoon(force = true)
-          results.add(call to exec)
+        } finally {
+          watchdogPausedRef.set(false)
         }
-        watchdogPaused = false
 
         val anyTodoUpdated = results.any { it.second.todoUpdated }
         roundsWithoutTodoUpdate = if (anyTodoUpdated) 0 else roundsWithoutTodoUpdate + 1
@@ -1293,30 +1381,35 @@ class RunManager @Inject constructor(
           break
         }
       }
-    } catch (e: CancellationException) {
-      if (providerError == null) throw e
-    } catch (e: Exception) {
-      providerError = e
-    } finally {
-      watchdog.cancel()
+    }
+    if (outcome.error != null && providerError == null) {
+      providerError = outcome.error
+    }
+    if (providerError == null && mdTracker.finalRaw().isBlank() && pendingActions.isEmpty() && artifacts.isEmpty()) {
+      providerError = TurnResponseRecovery.emptyCompletionError(reasoningBuf.length)
     }
 
-    val finalMsg = currentStreamingMessage(done = true).copy(providerLabel = activeProviderId.displayName)
-    saveMessageAny(accountId, finalMsg)
-    val nextTaskStatus = when {
-      providerError == null -> "idle"
-      providerError is AppError.QuotaExhausted -> "idle"
-      else -> "interrupted"
+    withContext(NonCancellable) {
+      val finalMsg = currentStreamingMessage(done = true).copy(providerLabel = activeProviderId.displayName)
+      saveMessageAny(accountId, finalMsg)
+      val nextTaskStatus = when {
+        providerError == null -> "idle"
+        providerError is AppError.QuotaExhausted -> "idle"
+        else -> "interrupted"
+      }
+      val nextPauseReason = if (nextTaskStatus == "interrupted") finalMsg.errorMessage else null
+      val updatedConv = conv.copy(
+        title = effectiveTitle,
+        updatedAtMs = System.currentTimeMillis(),
+        compactSummary = compactSummary,
+        taskStatus = nextTaskStatus,
+        taskPauseReason = nextPauseReason,
+      )
+      saveConversationAny(updatedConv)
     }
-    val nextPauseReason = if (nextTaskStatus == "interrupted") providerError?.message else null
-    val updatedConv = conv.copy(
-      updatedAtMs = System.currentTimeMillis(),
-      compactSummary = compactSummary,
-      taskStatus = nextTaskStatus,
-      taskPauseReason = nextPauseReason,
-    )
-    saveConversationAny(updatedConv)
   }
+
+  private fun searchDepth(prefs: com.nexo.mailai.core.model.AppPreferences): SearchDepth = prefs.searchDepth
 
   suspend fun createNewConversation(
     accountId: String,
@@ -1380,4 +1473,122 @@ object FollowUpSuggester {
     }
     return out.take(3)
   }
+}
+
+internal data class WatchdogOutcome(
+  val error: Throwable? = null,
+  val timedOut: Boolean = false,
+)
+
+/**
+ * Isolates turn work in a child coroutine so a stall watchdog timeout cancels ONLY the stalled
+ * work without cancelling the caller coroutine (allowing error cards & interrupted state to persist).
+ */
+internal suspend fun executeWithStallWatchdog(
+  watchdogScope: CoroutineScope,
+  timeoutMs: Long,
+  noticeMs: Long,
+  pollIntervalMs: Long = 2_000L,
+  nowMs: () -> Long = { System.currentTimeMillis() },
+  isPaused: () -> Boolean,
+  lastActivityMs: () -> Long,
+  resetActivityMs: () -> Unit,
+  onNotice: (idleMs: Long) -> Unit,
+  timeoutErrorFactory: () -> Throwable,
+  block: suspend () -> Unit,
+): WatchdogOutcome {
+  val timedOut = AtomicBoolean(false)
+  val capturedError = AtomicReference<Throwable?>(null)
+  val workJob = AtomicReference<Job?>(null)
+
+  val watchdog = watchdogScope.launch {
+    while (isActive) {
+      delay(pollIntervalMs)
+      if (isPaused()) {
+        resetActivityMs()
+        continue
+      }
+      val idle = nowMs() - lastActivityMs()
+      if (idle >= timeoutMs) {
+        timedOut.set(true)
+        capturedError.set(timeoutErrorFactory())
+        workJob.get()?.cancel()
+        break
+      } else if (idle >= noticeMs) {
+        onNotice(idle)
+      }
+    }
+  }
+
+  try {
+    coroutineScope {
+      workJob.set(
+        launch {
+          block()
+        },
+      )
+    }
+  } catch (e: CancellationException) {
+    if (!timedOut.get() || !currentCoroutineContext().isActive) throw e
+    if (capturedError.get() == null) capturedError.set(timeoutErrorFactory())
+  } catch (t: Throwable) {
+    capturedError.set(t)
+  } finally {
+    watchdog.cancel()
+  }
+  return WatchdogOutcome(error = capturedError.get(), timedOut = timedOut.get())
+}
+
+internal data class ContinuationPlan(
+  val assistantPartialText: String?,
+  val nudgeUserPrompt: String,
+  val disableThinking: Boolean = true,
+)
+
+internal object TurnResponseRecovery {
+  const val MAX_CONTINUATIONS = 2
+
+  fun nextContinuation(
+    roundText: String,
+    roundReasoning: String,
+    roundTruncated: Boolean,
+    hasPriorToolsOrToolResult: Boolean,
+    continuationsUsed: Int,
+    maxContinuations: Int = MAX_CONTINUATIONS,
+  ): ContinuationPlan? {
+    if (continuationsUsed >= maxContinuations) return null
+    if (roundText.isBlank()) {
+      val prompt = when {
+        roundReasoning.isNotBlank() -> {
+          val tail = roundReasoning.trim().takeLast(1_400)
+          "Bạn đã suy luận xong (hoặc vừa chạm giới hạn token suy nghĩ) nhưng chưa xuất câu trả lời cuối cùng cho người dùng. Không cần suy luận lại từ đầu — hãy dựa trên mạch suy nghĩ ngay dưới đây để viết thẳng câu trả lời hoàn chỉnh, rõ ràng ngay:\n\n[Mạch suy nghĩ trước đó]\n$tail"
+        }
+        hasPriorToolsOrToolResult ->
+          "Hãy trả lời ngắn gọn kết quả hoặc tóm tắt các bước vừa thực hiện cho người dùng."
+        else ->
+          "Bạn chưa trả lời nội dung nào. Hãy đưa ra câu trả lời trực tiếp, ngắn gọn cho yêu cầu trên ngay bây giờ."
+      }
+      return ContinuationPlan(
+        assistantPartialText = null,
+        nudgeUserPrompt = prompt,
+        disableThinking = true,
+      )
+    }
+    if (roundTruncated) {
+      return ContinuationPlan(
+        assistantPartialText = roundText,
+        nudgeUserPrompt = "Câu trả lời vừa bị cắt ngang do đạt giới hạn độ dài token. Hãy viết TIẾP NỐI ngay lập tức từ điểm đang dừng, không lặp lại phần đã viết ở trên.",
+        disableThinking = true,
+      )
+    }
+    return null
+  }
+
+  fun emptyCompletionError(reasoningChars: Int): AppError.Unknown = AppError.Unknown(
+    if (reasoningChars > 0) {
+      "Mô hình đã suy luận ($reasoningChars ký tự) nhưng hết giới hạn token hoặc dừng trước khi xuất câu trả lời cuối cùng. Bạn có thể bấm \"Thử lại\" hoặc chuyển sang Gemini / chọn mô hình khác."
+    } else {
+      "Mô hình đã kết thúc phản hồi nhưng không trả về nội dung nào. Vui lòng bấm \"Thử lại\" hoặc đổi mô hình khác."
+    },
+  )
 }

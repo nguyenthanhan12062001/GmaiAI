@@ -68,7 +68,7 @@ data class LlmRequest(
   val messages: List<LlmMessage>,
   val tools: List<ToolSchema>,
   val modelId: String,
-  val maxOutputTokens: Int = 4096,
+  val maxOutputTokens: Int = 8192,
   val cacheKey: String? = null,
   val disableThinking: Boolean = false,
 )
@@ -92,6 +92,7 @@ sealed interface StreamEvent {
   data class ProviderPartCaptured(val part: ProviderTurnPart) : StreamEvent
   data class ModelSwitched(val fromModel: String, val toModel: String, val reason: String) : StreamEvent
   data class Usage(val usage: LlmUsage) : StreamEvent
+  data class Truncated(val reason: String) : StreamEvent
   data object Done : StreamEvent
 }
 
@@ -275,6 +276,8 @@ object HarnessEnvironmentPrompt {
 /** Tracks streamed Markdown chunks to keep unclosed code fences/formatting balanced during live UI updates. */
 class MarkdownStreamTracker {
   private val buffer = StringBuilder()
+
+  val currentLength: Int get() = buffer.length
 
   fun append(delta: String): String {
     buffer.append(delta)

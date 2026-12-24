@@ -109,6 +109,7 @@ fun RichMarkdownContent(
   markdown: String,
   isStreaming: Boolean = false,
   webSources: List<WebSourceReceipt> = emptyList(),
+  messageKey: String = "",
   onCitationClick: ((Int) -> Unit)? = null,
   onLinkError: ((String) -> Unit)? = null,
   modifier: Modifier = Modifier,
@@ -116,7 +117,7 @@ fun RichMarkdownContent(
   val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
   val clipboard = LocalClipboardManager.current
   val context = LocalContext.current
-  val checkedOverrides = remember(markdown.hashCode() / 31) { mutableStateMapOf<Int, Boolean>() }
+  val checkedOverrides = remember(messageKey) { mutableStateMapOf<Int, Boolean>() }
   val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
 
   val proseStyle = TextStyle(
@@ -132,23 +133,25 @@ fun RichMarkdownContent(
   val citationFg = MaterialTheme.colorScheme.onPrimaryContainer
   val strikeColor = MaterialTheme.colorScheme.onSurfaceVariant
 
-  val openSafeUrl: (String) -> Unit = { rawUrl ->
-    val parsed = rawUrl.toHttpUrlOrNull()
-    if (parsed == null || parsed.scheme !in setOf("http", "https")) {
-      onLinkError?.invoke("Liên kết không hợp lệ.")
-    } else {
-      runCatching {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(parsed.toString()))
-          .addCategory(Intent.CATEGORY_BROWSABLE)
-        context.startActivity(intent)
-      }.onFailure {
-        onLinkError?.invoke("Không tìm thấy trình duyệt để mở liên kết.")
+  val openSafeUrl: (String) -> Unit = remember(context, onLinkError) {
+    { rawUrl ->
+      val parsed = rawUrl.toHttpUrlOrNull()
+      if (parsed == null || parsed.scheme !in setOf("http", "https")) {
+        onLinkError?.invoke("Liên kết không hợp lệ.")
+      } else {
+        runCatching {
+          val intent = Intent(Intent.ACTION_VIEW, Uri.parse(parsed.toString()))
+            .addCategory(Intent.CATEGORY_BROWSABLE)
+          context.startActivity(intent)
+        }.onFailure {
+          onLinkError?.invoke("Không tìm thấy trình duyệt để mở liên kết.")
+        }
       }
     }
   }
 
-  SelectionContainer(modifier = modifier) {
-    Column {
+  val content: @Composable (Modifier) -> Unit = { colModifier ->
+    Column(modifier = colModifier) {
       blocks.forEachIndexed { idx, block ->
         val topPad = when {
           idx == 0 -> 0.dp
@@ -171,17 +174,23 @@ fun RichMarkdownContent(
                 2 -> MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
                 else -> MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
               }
-              val annotated = parseInlineMarkdown(block.text, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources.size)
+              val annotated = remember(block.text, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources.size) {
+                parseInlineMarkdown(block.text, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources.size)
+              }
               RichInlineText(annotated, style, openSafeUrl, onCitationClick, webSources)
             }
             is MdBlock.Paragraph -> {
-              val annotated = parseInlineMarkdown(block.text, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources.size)
+              val annotated = remember(block.text, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources.size) {
+                parseInlineMarkdown(block.text, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources.size)
+              }
               RichInlineText(annotated, proseStyle, openSafeUrl, onCitationClick, webSources)
             }
             is MdBlock.Bullet -> {
               Row(modifier = Modifier.fillMaxWidth()) {
                 Text("•", style = proseStyle.copy(color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold), modifier = Modifier.width(18.dp))
-                val annotated = parseInlineMarkdown(block.text, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources.size)
+                val annotated = remember(block.text, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources.size) {
+                  parseInlineMarkdown(block.text, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources.size)
+                }
                 Box(Modifier.weight(1f)) {
                   RichInlineText(annotated, proseStyle, openSafeUrl, onCitationClick, webSources)
                 }
@@ -195,7 +204,9 @@ fun RichMarkdownContent(
                   textAlign = TextAlign.End,
                   modifier = Modifier.width(26.dp).padding(end = 6.dp),
                 )
-                val annotated = parseInlineMarkdown(block.text, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources.size)
+                val annotated = remember(block.text, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources.size) {
+                  parseInlineMarkdown(block.text, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources.size)
+                }
                 Box(Modifier.weight(1f)) {
                   RichInlineText(annotated, proseStyle, openSafeUrl, onCitationClick, webSources)
                 }
@@ -205,7 +216,9 @@ fun RichMarkdownContent(
               val checked = checkedOverrides[block.id] ?: block.checked
               Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                 Checkbox(checked = checked, onCheckedChange = { checkedOverrides[block.id] = it })
-                val annotated = parseInlineMarkdown(block.text, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources.size)
+                val annotated = remember(block.text, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources.size) {
+                  parseInlineMarkdown(block.text, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources.size)
+                }
                 RichInlineText(
                   annotated = annotated,
                   style = proseStyle.copy(
@@ -240,7 +253,9 @@ fun RichMarkdownContent(
                     .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(2.dp)),
                 )
                 Spacer(Modifier.width(10.dp))
-                val annotated = parseInlineMarkdown(block.text, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources.size)
+                val annotated = remember(block.text, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources.size) {
+                  parseInlineMarkdown(block.text, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources.size)
+                }
                 RichInlineText(annotated, proseStyle.copy(fontStyle = FontStyle.Italic, color = MaterialTheme.colorScheme.onSurfaceVariant), openSafeUrl, onCitationClick, webSources)
               }
             }
@@ -248,7 +263,13 @@ fun RichMarkdownContent(
               CalloutCard(block, proseStyle, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources, openSafeUrl, onCitationClick)
             }
             is MdBlock.CodeBlock -> {
-              IdeCodeBlockCard(block, isDark, onCopy = { clipboard.setText(AnnotatedString(block.code)) })
+              val shouldHighlight = !(isStreaming && idx == blocks.lastIndex)
+              IdeCodeBlockCard(
+                block = block,
+                isDark = isDark,
+                highlightSyntax = shouldHighlight,
+                onCopy = { clipboard.setText(AnnotatedString(block.code)) },
+              )
             }
             is MdBlock.Table -> {
               SmartTableCard(
@@ -272,6 +293,14 @@ fun RichMarkdownContent(
         Spacer(Modifier.height(2.dp))
         AnimatedStreamingCursor()
       }
+    }
+  }
+
+  if (isStreaming) {
+    content(modifier)
+  } else {
+    SelectionContainer(modifier = modifier) {
+      content(Modifier)
     }
   }
 }
@@ -351,7 +380,9 @@ private fun CalloutCard(
           Spacer(Modifier.width(6.dp))
           Text(block.title.ifBlank { defaultLabel }, style = MaterialTheme.typography.labelMedium, color = accent)
         }
-        val annotated = parseInlineMarkdown(block.text, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources.size)
+        val annotated = remember(block.text, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources.size) {
+          parseInlineMarkdown(block.text, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources.size)
+        }
         RichInlineText(annotated, proseStyle.copy(fontSize = 14.sp, lineHeight = 21.sp), onOpenUrl, onCitationClick, webSources)
       }
     }
@@ -362,6 +393,7 @@ private fun CalloutCard(
 private fun IdeCodeBlockCard(
   block: MdBlock.CodeBlock,
   isDark: Boolean,
+  highlightSyntax: Boolean = true,
   onCopy: () -> Unit,
 ) {
   var wrap by remember { mutableStateOf(false) }
@@ -372,8 +404,12 @@ private fun IdeCodeBlockCard(
   val displayedCode = remember(block.code, expanded, collapsible) {
     if (collapsible && !expanded) lines.take(16).joinToString("\n") else block.code
   }
-  val highlighted = remember(displayedCode, block.language, isDark) {
-    SyntaxHighlighter.highlight(displayedCode, block.language, isDark)
+  val highlighted = remember(displayedCode, block.language, isDark, highlightSyntax) {
+    if (highlightSyntax) {
+      SyntaxHighlighter.highlight(displayedCode, block.language, isDark)
+    } else {
+      AnnotatedString(displayedCode)
+    }
   }
 
   LaunchedEffect(copied) {
@@ -543,7 +579,9 @@ private fun SmartTableCard(
             .padding(vertical = 8.dp),
         ) {
           block.headers.forEach { h ->
-            val annotated = parseInlineMarkdown(h, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources.size)
+            val annotated = remember(h, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources.size) {
+              parseInlineMarkdown(h, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources.size)
+            }
             RichInlineText(
               annotated = annotated,
               style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface),
@@ -560,7 +598,9 @@ private fun SmartTableCard(
           Row(modifier = Modifier.background(zebraBg).padding(vertical = 7.dp)) {
             block.headers.indices.forEach { cIdx ->
               val cellText = row.getOrNull(cIdx).orEmpty()
-              val annotated = parseInlineMarkdown(cellText, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources.size)
+              val annotated = remember(cellText, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources.size) {
+                parseInlineMarkdown(cellText, inlineCodeBg, inlineCodeFg, linkColor, citationBg, citationFg, strikeColor, webSources.size)
+              }
               RichInlineText(
                 annotated = annotated,
                 style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 19.sp, color = MaterialTheme.colorScheme.onSurface),
@@ -692,7 +732,7 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
 private fun splitTableRow(row: String): List<String> =
   row.trim().trim('|').split('|').map { it.trim() }
 
-private val citationRegex = Regex("""^\[(\d{1,2})]""")
+private val citationRegex = Regex("""\[(\d{1,2})]""")
 
 private fun parseInlineMarkdown(
   text: String,
@@ -768,7 +808,7 @@ private fun parseInlineMarkdown(
           }
         }
         // Inline citation chip [1], [2] when web sources exist
-        val citMatch = if (webSourceCount > 0) citationRegex.find(text.substring(i)) else null
+        val citMatch = if (webSourceCount > 0) citationRegex.matchAt(text, i) else null
         val citNum = citMatch?.groupValues?.get(1)?.toIntOrNull()
         if (citMatch != null && citNum != null && citNum in 1..webSourceCount) {
           pushStringAnnotation(tag = TAG_CITATION, annotation = citNum.toString())
