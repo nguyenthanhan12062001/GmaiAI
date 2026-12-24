@@ -39,6 +39,9 @@ interface AccountDao {
   @Query("UPDATE reminders SET accountId = :toAccountId WHERE accountId = :fromAccountId")
   suspend fun migrateRemindersAccount(fromAccountId: String, toAccountId: String)
 
+  @Query("UPDATE prompt_templates SET accountId = :toAccountId WHERE accountId = :fromAccountId")
+  suspend fun migratePromptTemplatesAccount(fromAccountId: String, toAccountId: String)
+
   @Transaction
   suspend fun upsertAndMigrateGuestData(
     account: AccountEntity,
@@ -50,6 +53,7 @@ interface AccountDao {
       migrateMessagesAccount(guestAccountId, account.accountId)
       migrateMemoriesAccount(guestAccountId, account.accountId)
       migrateRemindersAccount(guestAccountId, account.accountId)
+      migratePromptTemplatesAccount(guestAccountId, account.accountId)
     }
     upsert(account)
     if (makeActive) {
@@ -226,6 +230,20 @@ interface ChatDao {
   @Query("UPDATE chat_messages SET feedback = :feedback WHERE id = :id")
   suspend fun setMessageFeedback(id: String, feedback: String?)
 
+  @Query(
+    """UPDATE chat_messages SET content = :content, reasoningContent = :reasoningContent,
+       modelId = :modelId, variantsJson = :variantsJson, activeVariantIndex = :activeVariantIndex
+       WHERE id = :id""",
+  )
+  suspend fun updateMessageVariantSelection(
+    id: String,
+    content: String,
+    reasoningContent: String?,
+    modelId: String?,
+    variantsJson: String,
+    activeVariantIndex: Int,
+  )
+
   @Query("DELETE FROM chat_messages WHERE id = :id")
   suspend fun deleteMessage(id: String)
 
@@ -396,4 +414,37 @@ interface UsageEventDao {
 
   @Query("DELETE FROM usage_events")
   suspend fun clearAll()
+}
+
+@Dao
+interface ThreadAiCacheDao {
+  @Query(
+    """SELECT * FROM thread_ai_cache
+       WHERE accountId = :accountId AND threadId = :threadId AND kind = :kind LIMIT 1""",
+  )
+  suspend fun get(accountId: String, threadId: String, kind: String): ThreadAiCacheEntity?
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsert(entity: ThreadAiCacheEntity)
+
+  @Query("DELETE FROM thread_ai_cache WHERE accountId = :accountId AND threadId = :threadId")
+  suspend fun deleteForThread(accountId: String, threadId: String)
+
+  @Query("DELETE FROM thread_ai_cache WHERE accountId = :accountId")
+  suspend fun clearAccount(accountId: String)
+}
+
+@Dao
+interface PromptTemplateDao {
+  @Query("SELECT * FROM prompt_templates WHERE accountId = :accountId ORDER BY updatedAtMs DESC")
+  fun observeTemplates(accountId: String): Flow<List<PromptTemplateEntity>>
+
+  @Query("SELECT * FROM prompt_templates WHERE accountId = :accountId ORDER BY updatedAtMs DESC")
+  suspend fun getTemplates(accountId: String): List<PromptTemplateEntity>
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsert(entity: PromptTemplateEntity)
+
+  @Query("DELETE FROM prompt_templates WHERE id = :id")
+  suspend fun deleteById(id: String)
 }

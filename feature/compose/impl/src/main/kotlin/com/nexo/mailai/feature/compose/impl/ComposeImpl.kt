@@ -30,8 +30,10 @@ import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.FactCheck
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -71,6 +73,7 @@ import androidx.lifecycle.viewModelScope
 import com.nexo.mailai.core.common.AppDispatchers
 import com.nexo.mailai.core.common.AppError
 import com.nexo.mailai.core.common.EmailValidator
+import com.nexo.mailai.core.common.MailSafetyRules
 import com.nexo.mailai.core.common.RichTextHtmlCodec
 import com.nexo.mailai.core.common.runCatchingCancellable
 import com.nexo.mailai.core.common.safeId
@@ -82,6 +85,7 @@ import com.nexo.mailai.core.database.UserPreferencesDataSource
 import com.nexo.mailai.core.model.ComposeDraft
 import com.nexo.mailai.core.model.EmailTemplate
 import com.nexo.mailai.core.model.OutboxItem
+import com.nexo.mailai.core.model.PreSendCheckResult
 import com.nexo.mailai.core.network.AccountTokenProvider
 import com.nexo.mailai.core.network.GmailApiService
 import com.nexo.mailai.core.network.GmailDraftRequestDto
@@ -221,6 +225,8 @@ data class ComposeUiState(
   val isSending: Boolean = false,
   val isAssisting: Boolean = false,
   val aiPreviewText: String? = null,
+  val isCheckingPreSend: Boolean = false,
+  val preSendCheckResult: PreSendCheckResult? = null,
   val message: String? = null,
   val errorMessage: String? = null,
   val savedDraftLabel: String? = null,
@@ -386,6 +392,35 @@ class ComposeViewModel @Inject constructor(
   fun clearAiPreview() {
     _uiState.update { it.copy(aiPreviewText = null) }
   }
+
+  fun runPreSendAiCheck(subject: String, body: String, to: String, cc: String) {
+    viewModelScope.launch {
+      _uiState.update { it.copy(isCheckingPreSend = true, errorMessage = null, preSendCheckResult = null) }
+      val p = prefs.preferences.first()
+      aiTextHelper.preSendCheck(
+        subject = subject,
+        body = RichTextHtmlCodec.toPlainText(body),
+        to = to,
+        cc = cc,
+        attachmentCount = _uiState.value.attachments.size,
+        provider = p.aiProvider,
+        kiloModelId = p.kiloModelId,
+      ).onSuccess { result ->
+        _uiState.update { it.copy(isCheckingPreSend = false, preSendCheckResult = result) }
+      }.onFailure { e ->
+        _uiState.update {
+          it.copy(
+            isCheckingPreSend = false,
+            errorMessage = e.localizedMessage ?: "Không thể kiểm tra email bằng AI.",
+          )
+        }
+      }
+    }
+  }
+
+  fun clearPreSendCheckResult() {
+    _uiState.update { it.copy(preSendCheckResult = null) }
+  }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -478,12 +513,11 @@ fun ComposeScreen(
   BackHandler(onBack = handleBack)
 
   val triggerSend: () -> Unit = {
-    val missingAttachmentHint = Regex("(?i)(đính kèm|dinh kem|tệp đính kèm|attached|attachment|gửi file|gui file)")
-      .containsMatchIn(body) && state.attachments.isEmpty()
+    val missingAttachmentHint = MailSafetyRules.missingAttachmentWarning(subject, body, state.attachments.isNotEmpty())
     val blankSubject = subject.isBlank()
     when {
       blankSubject -> preSendWarning = "Email chưa có tiêu đề. Bạn vẫn muốn gửi chứ?"
-      missingAttachmentHint -> preSendWarning = "Nội dung có nhắc đến tệp đính kèm nhưng chưa có tệp nào. Vẫn gửi?"
+      missingAttachmentHint != null -> preSendWarning = "$missingAttachmentHint Vẫn gửi?"
       else -> viewModel.send(buildDraft(), onSent)
     }
   }
@@ -642,6 +676,26 @@ fun ComposeScreen(
             label = { Text("Trợ lý AI") },
             modifier = Modifier.testTag("compose_ai_chip"),
           )
+          AssistChip(
+            onClick = {
+              viewModel.runPreSendAiCheck(
+                subject = subject,
+                body = body,
+                to = effectiveTo().joinToString(", "),
+                cc = effectiveCc().joinToString(", "),
+              )
+            },
+            enabled = !state.isCheckingPreSend && (subject.isNotBlank() || body.isNotBlank()),
+            leadingIcon = {
+              if (state.isCheckingPreSend) {
+                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+              } else {
+                Icon(Icons.Filled.FactCheck, contentDescription = null, modifier = Modifier.size(16.dp))
+              }
+            },
+            label = { Text(if (state.isCheckingPreSend) "Đang kiểm tra…" else "Kiểm tra AI") },
+            modifier = Modifier.testTag("compose_presend_check_chip"),
+          )
           FilterChip(
             selected = showRichToolbar,
             onClick = { showRichToolbar = !showRichToolbar },
@@ -653,6 +707,38 @@ fun ComposeScreen(
               onClick = { includeSignature = !includeSignature },
               label = { Text("Chữ ký") },
             )
+          }
+        }
+
+        // G3 Instant 0-token heuristic warning banner
+        val instantWarning = remember(subject, body, state.attachments.size) {
+          MailSafetyRules.missingAttachmentWarning(subject, body, state.attachments.isNotEmpty())
+        }
+        if (instantWarning != null) {
+          Surface(
+            color = MaterialTheme.colorScheme.tertiaryContainer,
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 16.dp, vertical = 4.dp)
+              .testTag("compose_missing_attachment_banner"),
+          ) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+              Icon(Icons.Filled.WarningAmber, contentDescription = null, tint = MaterialTheme.colorScheme.onTertiaryContainer, modifier = Modifier.size(18.dp))
+              Spacer(Modifier.width(8.dp))
+              Text(
+                text = instantWarning,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                modifier = Modifier.weight(1f),
+              )
+              TextButton(onClick = { docPicker.launch(arrayOf("*/*")) }) {
+                Text("Đính kèm")
+              }
+            }
           }
         }
 
@@ -815,6 +901,47 @@ fun ComposeScreen(
       },
       dismissButton = {
         TextButton(onClick = { preSendWarning = null }) { Text("Quay lại") }
+      },
+    )
+  }
+
+  state.preSendCheckResult?.let { res ->
+    AlertDialog(
+      onDismissRequest = viewModel::clearPreSendCheckResult,
+      icon = {
+        Icon(
+          imageVector = if (res.ok && res.warnings.isEmpty()) Icons.Filled.FactCheck else Icons.Filled.WarningAmber,
+          contentDescription = null,
+          tint = if (res.ok && res.warnings.isEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+        )
+      },
+      title = { Text(if (res.ok && res.warnings.isEmpty()) "Email sẵn sàng gửi" else "Lưu ý trước khi gửi") },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          if (res.warnings.isEmpty()) {
+            Text("Không phát hiện lỗi đính kèm, giọng điệu, người nhận hoặc rò rỉ dữ liệu nhạy cảm.")
+          } else {
+            res.warnings.forEach { w ->
+              Text("• $w", style = MaterialTheme.typography.bodySmall)
+            }
+          }
+          if (res.suggestion.isNotBlank()) {
+            Text(
+              text = "Gợi ý: ${res.suggestion}",
+              style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+              color = MaterialTheme.colorScheme.primary,
+            )
+          }
+        }
+      },
+      confirmButton = {
+        TextButton(onClick = {
+          viewModel.clearPreSendCheckResult()
+          viewModel.send(buildDraft(), onSent)
+        }) { Text("Vẫn gửi") }
+      },
+      dismissButton = {
+        TextButton(onClick = viewModel::clearPreSendCheckResult) { Text("Sửa tiếp") }
       },
     )
   }

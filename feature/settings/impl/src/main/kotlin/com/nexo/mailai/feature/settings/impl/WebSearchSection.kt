@@ -18,7 +18,6 @@ import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.outlined.Key
-import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -53,13 +52,14 @@ import com.nexo.mailai.core.model.WebSearchProviderInfo
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun WebSearchSettingsCard(
+internal fun WebSearchAccordionContent(
   searchDepth: SearchDepth,
   disabledProviders: Set<String>,
   providers: List<WebSearchProviderInfo>,
   keyPools: Map<String, SearchKeyPool>,
   keyCheck: Pair<String, SearchKeyCheckResult>?,
   isTestingKey: Boolean,
+  matchedItems: Set<SettingsItemId>,
   onSelectDepth: (SearchDepth) -> Unit,
   onToggleProvider: (String, Boolean) -> Unit,
   onSaveKey: (providerId: String, label: String, key: String, testFirst: Boolean) -> Unit,
@@ -75,80 +75,51 @@ internal fun WebSearchSettingsCard(
   val keylessEnabled = "keyless" !in disabledProviders
   val readyApiCount = remember(providers) { providers.count { it.isReady } }
 
-  Surface(
-    color = MaterialTheme.colorScheme.surfaceContainer,
-    shape = RoundedCornerShape(18.dp),
-    modifier = Modifier.fillMaxWidth(),
+  // 1. Search depth
+  SettingsItemBlock(
+    highlighted = SettingsItemId.SEARCH_DEPTH in matchedItems,
+    title = "Mức độ tìm kiếm",
+    subtitle = searchDepth.summaryVi,
   ) {
-    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-      Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-        Icon(
-          imageVector = Icons.Outlined.Language,
-          contentDescription = null,
-          tint = MaterialTheme.colorScheme.primary,
-          modifier = Modifier.size(20.dp),
-        )
-        Spacer(Modifier.width(8.dp))
-        Text(
-          text = "Tìm kiếm Internet & Trình duyệt nền",
-          style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-          color = MaterialTheme.colorScheme.primary,
-          modifier = Modifier.weight(1f),
+    FlowRow(
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+      verticalArrangement = Arrangement.spacedBy(4.dp),
+      modifier = Modifier.fillMaxWidth(),
+    ) {
+      SearchDepth.entries.forEach { depth ->
+        FilterChip(
+          selected = searchDepth == depth,
+          onClick = { onSelectDepth(depth) },
+          label = { Text(depth.labelVi, style = MaterialTheme.typography.labelSmall) },
+          modifier = Modifier.testTag("search_depth_${depth.name.lowercase()}"),
         )
       }
+    }
+  }
 
-      Text(
-        text = "Mức độ: ${searchDepth.labelVi} · $readyApiCount API sẵn sàng · ${if (keylessEnabled) "Công cụ công khai bật" else "Công cụ công khai tắt"}",
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-      )
+  // 2. Public keyless providers
+  SettingsItemBlock(
+    highlighted = SettingsItemId.KEYLESS_SEARCH in matchedItems,
+  ) {
+    SettingsSwitchRow(
+      label = "Tìm kiếm công khai không cần key",
+      description = "DuckDuckGo · Bing · Brave · Google (miễn phí, tự fallback WebView khi gặp JS).",
+      checked = keylessEnabled,
+      onCheckedChange = { onToggleProvider("keyless", it) },
+      switchTestTag = "search_keyless_switch",
+    )
+  }
 
-      FlowRow(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-        modifier = Modifier.fillMaxWidth(),
-      ) {
-        SearchDepth.entries.forEach { depth ->
-          FilterChip(
-            selected = searchDepth == depth,
-            onClick = { onSelectDepth(depth) },
-            label = { Text(depth.labelVi, style = MaterialTheme.typography.labelSmall) },
-            modifier = Modifier.testTag("search_depth_${depth.name.lowercase()}"),
-          )
-        }
-      }
-
-      HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-      Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.weight(1f)) {
-          Text("Tìm kiếm công khai không cần key", style = MaterialTheme.typography.bodyMedium)
-          Text(
-            text = "DuckDuckGo · Bing · Brave · Google (miễn phí, tự fallback WebView khi gặp JS).",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
-        }
-        Switch(
-          checked = keylessEnabled,
-          onCheckedChange = { onToggleProvider("keyless", it) },
-          modifier = Modifier.testTag("search_keyless_switch"),
-        )
-      }
-
-      val visibleProviders = remember(providers, showAllProviders) {
-        if (showAllProviders) providers else providers.take(4)
-      }
-
-      if (visibleProviders.isNotEmpty()) {
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        Text(
-          text = "API tìm kiếm nâng cao (tùy chọn, xoay vòng nhiều key)",
-          style = MaterialTheme.typography.labelMedium,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-      }
-
+  // 3. API providers & Key pools
+  val visibleProviders = remember(providers, showAllProviders) {
+    if (showAllProviders) providers else providers.take(4)
+  }
+  if (providers.isNotEmpty()) {
+    SettingsItemBlock(
+      highlighted = SettingsItemId.SEARCH_API_POOLS in matchedItems,
+      title = "API Key & Key Pools",
+      subtitle = "$readyApiCount/${providers.size} nguồn API sẵn sàng (xoay vòng nhiều key)",
+    ) {
       visibleProviders.forEach { info ->
         val pool = keyPools[info.id] ?: SearchKeyPool()
         val statusLabel = when {
@@ -159,7 +130,7 @@ internal fun WebSearchSettingsCard(
         }
         Surface(
           shape = RoundedCornerShape(12.dp),
-          color = MaterialTheme.colorScheme.surfaceContainerLow,
+          color = MaterialTheme.colorScheme.surfaceContainer,
           modifier = Modifier.fillMaxWidth(),
         ) {
           Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {

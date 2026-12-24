@@ -3,6 +3,8 @@ package com.nexo.mailai.feature.assistant.impl
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -14,6 +16,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import com.nexo.mailai.core.common.MailSafetyRules
 import java.util.Locale
 
 /**
@@ -31,6 +34,8 @@ class VoiceAndTtsState(
   private var recognizer: SpeechRecognizer? = null
   private var tts: TextToSpeech? = null
   private var ttsReady = false
+  private val mainHandler = Handler(Looper.getMainLooper())
+  private var onSpeakComplete: ((String) -> Unit)? = null
 
   fun startListening(onResult: (String) -> Unit) {
     if (!SpeechRecognizer.isRecognitionAvailable(context)) {
@@ -74,18 +79,20 @@ class VoiceAndTtsState(
     isListening = false
   }
 
-  fun toggleSpeak(messageId: String, rawText: String) {
-    if (speakingMessageId == messageId) {
+  fun toggleSpeak(messageId: String, rawText: String, onDone: (() -> Unit)? = null) {
+    if (speakingMessageId == messageId && onDone == null) {
       stopSpeaking()
       return
     }
-    val cleanText = rawText
-      .replace(Regex("```[\\s\\S]*?```"), " [đoạn mã] ")
-      .replace(Regex("[#*_`>]"), "")
-      .trim()
-      .take(3_000)
-    if (cleanText.isBlank()) return
+    val cleanText = MailSafetyRules.stripMarkdownForPlainText(
+      rawText.replace(Regex("```[\\s\\S]*?```"), " [đoạn mã] "),
+    ).take(3_000)
+    if (cleanText.isBlank()) {
+      onDone?.invoke()
+      return
+    }
 
+    onSpeakComplete = onDone?.let { cb -> { id -> if (id == messageId) cb() } }
     speakingMessageId = messageId
     if (tts == null) {
       tts = TextToSpeech(context) { status ->
@@ -98,17 +105,30 @@ class VoiceAndTtsState(
           tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {}
             override fun onDone(utteranceId: String?) {
-              if (speakingMessageId == utteranceId) speakingMessageId = null
+              mainHandler.post {
+                val cb = onSpeakComplete
+                onSpeakComplete = null
+                if (speakingMessageId == utteranceId) speakingMessageId = null
+                if (utteranceId != null) cb?.invoke(utteranceId)
+              }
             }
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
-              if (speakingMessageId == utteranceId) speakingMessageId = null
+              mainHandler.post {
+                val cb = onSpeakComplete
+                onSpeakComplete = null
+                if (speakingMessageId == utteranceId) speakingMessageId = null
+                if (utteranceId != null) cb?.invoke(utteranceId)
+              }
             }
           })
           tts?.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, messageId)
         } else {
-          speakingMessageId = null
-          onVoiceError("Không khởi tạo được bộ đọc giọng nói.")
+          mainHandler.post {
+            speakingMessageId = null
+            onSpeakComplete = null
+            onVoiceError("Không khởi tạo được bộ đọc giọng nói.")
+          }
         }
       }
     } else if (ttsReady) {
@@ -117,6 +137,7 @@ class VoiceAndTtsState(
   }
 
   fun stopSpeaking() {
+    onSpeakComplete = null
     runCatching { tts?.stop() }
     speakingMessageId = null
   }

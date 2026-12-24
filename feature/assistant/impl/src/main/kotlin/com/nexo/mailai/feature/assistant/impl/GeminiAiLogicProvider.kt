@@ -23,8 +23,7 @@ import com.nexo.mailai.core.common.safeId
 import com.nexo.mailai.core.model.AiModelInfo
 import com.nexo.mailai.core.model.AiProviderId
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -508,42 +507,44 @@ internal suspend fun runStreamWithIdleTimeout(
   val lastChunkMs = AtomicLong(startMs)
   val hasVisibleOutput = AtomicBoolean(false)
   val timeoutError = AtomicReference<TimeoutException?>(null)
-  val workJob = AtomicReference<Job?>(null)
 
-  coroutineScope {
-    val watcher = launch {
-      while (isActive) {
-        delay(pollIntervalMs)
-        val now = nowMs()
-        if (now - lastChunkMs.get() >= idleTimeoutMs) {
-          timeoutError.set(TimeoutException("Mô hình không gửi dữ liệu mới quá ${idleTimeoutMs / 1000}s."))
-          workJob.get()?.cancel()
-          break
-        }
-        if (thinkingOnlyTimeoutMs != null && !hasVisibleOutput.get() && now - startMs >= thinkingOnlyTimeoutMs) {
-          timeoutError.set(TimeoutException("Mô hình suy luận quá ${thinkingOnlyTimeoutMs / 1000}s chưa xuất câu trả lời."))
-          workJob.get()?.cancel()
-          break
+  try {
+    coroutineScope {
+      val scope = this
+      val watcher = launch {
+        while (isActive) {
+          delay(pollIntervalMs)
+          val now = nowMs()
+          if (now - lastChunkMs.get() >= idleTimeoutMs) {
+            val err = TimeoutException("Mô hình không gửi dữ liệu mới quá ${idleTimeoutMs / 1000}s.")
+            timeoutError.set(err)
+            scope.cancel(CancellationException(err.message, err))
+            break
+          }
+          if (thinkingOnlyTimeoutMs != null && !hasVisibleOutput.get() && now - startMs >= thinkingOnlyTimeoutMs) {
+            val err = TimeoutException("Mô hình suy luận quá ${thinkingOnlyTimeoutMs / 1000}s chưa xuất câu trả lời.")
+            timeoutError.set(err)
+            scope.cancel(CancellationException(err.message, err))
+            break
+          }
         }
       }
-    }
 
-    try {
-      workJob.set(
-        launch {
-          block(
-            { lastChunkMs.set(nowMs()) },
-            { hasVisibleOutput.set(true) },
-          )
-        },
-      )
-      workJob.get()?.join()
-    } catch (e: CancellationException) {
-      if (timeoutError.get() == null || !currentCoroutineContext().isActive) throw e
-    } finally {
-      watcher.cancel()
+      // Run block directly on the collector's coroutine so Flow.emit() preserves SafeCollector invariants.
+      try {
+        block(
+          { lastChunkMs.set(nowMs()) },
+          { hasVisibleOutput.set(true) },
+        )
+      } finally {
+        watcher.cancel()
+      }
     }
+  } catch (e: CancellationException) {
+    val timedOut = timeoutError.get()
+    if (timedOut != null && currentCoroutineContext().isActive) {
+      throw timedOut
+    }
+    throw e
   }
-
-  timeoutError.get()?.let { throw it }
 }

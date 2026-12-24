@@ -5,9 +5,14 @@ import com.nexo.mailai.core.model.AiModelInfo
 import com.nexo.mailai.core.model.AiProviderId
 import com.nexo.mailai.core.model.ChatConversation
 import com.nexo.mailai.core.model.ChatMessage
+import com.nexo.mailai.core.model.MailThreadSummary
+import com.nexo.mailai.core.model.PhishingAssessment
+import com.nexo.mailai.core.model.PreSendCheckResult
 import com.nexo.mailai.core.model.SearchDepth
 import com.nexo.mailai.core.model.SearchKeyCheckResult
 import com.nexo.mailai.core.model.SearchKeyPool
+import com.nexo.mailai.core.model.SmartCardData
+import com.nexo.mailai.core.model.SmartReplySuggestion
 import com.nexo.mailai.core.model.ThreadDetail
 import com.nexo.mailai.core.model.WebSearchProviderInfo
 import kotlinx.coroutines.flow.Flow
@@ -20,7 +25,7 @@ data class AssistantRoute(
   val attachedThreadSubject: String? = null,
 )
 
-/** Unified text-generation helper reused by Thread Summary & Compose AI without leaking :impl. */
+/** Unified AI helper reused by Thread, Compose, Inbox & Briefing Worker without leaking :impl. */
 interface AiTextHelper {
   suspend fun summarizeThread(thread: ThreadDetail, provider: AiProviderId, kiloModelId: String): Result<String>
   suspend fun assistCompose(
@@ -31,6 +36,21 @@ interface AiTextHelper {
     kiloModelId: String,
   ): Result<String>
   suspend fun fetchKiloFreeModels(): Result<List<AiModelInfo>>
+  suspend fun assessPhishing(thread: ThreadDetail, provider: AiProviderId, kiloModelId: String): Result<PhishingAssessment>
+  suspend fun extractSmartCard(thread: ThreadDetail, provider: AiProviderId, kiloModelId: String): Result<SmartCardData>
+  suspend fun preSendCheck(
+    subject: String,
+    body: String,
+    to: String,
+    cc: String,
+    attachmentCount: Int,
+    provider: AiProviderId,
+    kiloModelId: String,
+  ): Result<PreSendCheckResult>
+  suspend fun suggestSmartReplies(thread: ThreadDetail, provider: AiProviderId, kiloModelId: String): Result<List<SmartReplySuggestion>>
+  suspend fun translateToVietnamese(text: String, provider: AiProviderId, kiloModelId: String): Result<String>
+  suspend fun translateSearchQuery(naturalQuery: String, provider: AiProviderId, kiloModelId: String): Result<String>
+  suspend fun generateDailyBriefing(threads: List<MailThreadSummary>, provider: AiProviderId, kiloModelId: String): Result<String>
 }
 
 /** Exposes Web Search provider configuration, key pools, and live key verification via :api. */

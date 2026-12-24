@@ -33,6 +33,7 @@ import com.nexo.mailai.core.network.GmailApiService
 import com.nexo.mailai.core.network.GmailMimeCodec
 import com.nexo.mailai.core.network.GmailModifyRequestDto
 import com.nexo.mailai.core.network.GmailSendRequestDto
+import com.nexo.mailai.feature.assistant.api.AiTextHelper
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
@@ -43,6 +44,10 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 @EntryPoint
@@ -56,13 +61,16 @@ interface MailSyncEntryPoint {
   fun api(): GmailApiService
   fun tokenProvider(): AccountTokenProvider
   fun json(): Json
+  fun aiTextHelper(): AiTextHelper
 }
 
 object MailSyncScheduler {
   const val UNIQUE_WORK_NAME = "mailai_periodic_sync"
   const val CHANNEL_ID = "mailai_new_mail"
+  const val BRIEFING_CHANNEL_ID = "mailai_daily_briefing"
   private const val GROUP_KEY = "mailai_new_mail_group"
   private const val SUMMARY_ID = 900100
+  private const val BRIEFING_NOTIF_ID = 900200
 
   fun apply(context: Context, enabled: Boolean, intervalMinutes: Int, wifiOnly: Boolean) {
     val wm = WorkManager.getInstance(context.applicationContext)
@@ -85,7 +93,7 @@ object MailSyncScheduler {
   suspend fun rescheduleFromPrefs(context: Context) {
     val entry = EntryPointAccessors.fromApplication(context.applicationContext, MailSyncEntryPoint::class.java)
     val p = entry.prefs().preferences.first()
-    apply(context, p.syncEnabled, p.syncIntervalMinutes, p.syncWifiOnly)
+    apply(context, p.syncEnabled || p.dailyBriefingEnabled, p.syncIntervalMinutes, p.syncWifiOnly)
   }
 
   internal fun ensureChannel(context: Context) {
@@ -100,6 +108,16 @@ object MailSyncScheduler {
           description = "Thông báo email mới và email quan trọng từ MailAI."
         }
         manager.createNotificationChannel(channel)
+      }
+      if (manager.getNotificationChannel(BRIEFING_CHANNEL_ID) == null) {
+        val briefingChannel = NotificationChannel(
+          BRIEFING_CHANNEL_ID,
+          "Bản tin hộp thư",
+          NotificationManager.IMPORTANCE_DEFAULT,
+        ).apply {
+          description = "Bản tin tóm tắt email sáng/tối bằng AI từ MailAI."
+        }
+        manager.createNotificationChannel(briefingChannel)
       }
     }
   }
@@ -146,6 +164,33 @@ object MailSyncScheduler {
         .build()
       runCatching { nm.notify(SUMMARY_ID, summary) }
     }
+  }
+
+  internal fun notifyDailyBriefing(context: Context, title: String, summaryText: String) {
+    if (summaryText.isBlank() || !hasNotificationPermission(context)) return
+    ensureChannel(context)
+    val nm = NotificationManagerCompat.from(context)
+    val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
+      flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+      putExtra(MailAiWidgetProvider.EXTRA_OPEN_TAB, MailAiWidgetProvider.TAB_CHAT)
+    }
+    val pi = launchIntent?.let {
+      PendingIntent.getActivity(
+        context,
+        BRIEFING_NOTIF_ID,
+        it,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+    }
+    val notif = NotificationCompat.Builder(context, BRIEFING_CHANNEL_ID)
+      .setSmallIcon(android.R.drawable.ic_dialog_info)
+      .setContentTitle(title)
+      .setContentText(summaryText)
+      .setStyle(NotificationCompat.BigTextStyle().bigText(summaryText))
+      .setAutoCancel(true)
+      .apply { if (pi != null) setContentIntent(pi) }
+      .build()
+    runCatching { nm.notify(BRIEFING_NOTIF_ID, notif) }
   }
 }
 
@@ -204,6 +249,7 @@ class MailSyncWorker(
     }
 
     if (!prefs.syncEnabled) {
+      maybeSendDailyBriefing(entry, prefs, accounts, mailDao, json)
       MailAiWidgetProvider.refreshAll(applicationContext)
       return Result.success()
     }
@@ -313,7 +359,56 @@ class MailSyncWorker(
       entry.prefs().markThreadIdsNotified(toMarkNotified)
     }
 
+    maybeSendDailyBriefing(entry, prefs, accounts, mailDao, json)
     MailAiWidgetProvider.refreshAll(applicationContext)
     return Result.success()
+  }
+
+  private suspend fun maybeSendDailyBriefing(
+    entry: MailSyncEntryPoint,
+    prefs: com.nexo.mailai.core.model.AppPreferences,
+    accounts: List<com.nexo.mailai.core.database.AccountEntity>,
+    mailDao: MailDao,
+    json: Json,
+  ) {
+    if (!prefs.dailyBriefingEnabled || accounts.isEmpty()) return
+    val cal = Calendar.getInstance()
+    val hour = cal.get(Calendar.HOUR_OF_DAY)
+    val slot = when (hour) {
+      prefs.dailyBriefingMorningHour, (prefs.dailyBriefingMorningHour + 1) -> "AM"
+      prefs.dailyBriefingEveningHour, (prefs.dailyBriefingEveningHour + 1).coerceAtMost(23) -> "PM"
+      else -> null
+    } ?: return
+    val dateStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+    val slotKey = "${dateStr}_$slot"
+    if (entry.prefs().lastBriefingSlotKey.first() == slotKey) return
+
+    val active = accounts.firstOrNull { it.isActive } ?: accounts.first()
+    val topEntities = runCatching { mailDao.getTopInboxThreads(active.accountId, 15) }.getOrDefault(emptyList())
+    if (topEntities.isEmpty()) return
+    val summaries = topEntities.map { e ->
+      MailThreadSummary(
+        accountId = e.accountId,
+        threadId = e.threadId,
+        senderName = e.senderName,
+        senderEmail = e.senderEmail,
+        subject = e.subject,
+        snippet = e.snippet,
+        timestampMs = e.timestampMs,
+        isUnread = e.isUnread,
+        isStarred = e.isStarred,
+        isImportant = e.isImportant,
+        hasAttachments = e.hasAttachments,
+        labelIds = runCatching { json.decodeFromString<List<String>>(e.labelIdsJson) }.getOrDefault(emptyList()),
+        messageCount = e.messageCount,
+        avatarColorIndex = e.avatarColorIndex,
+      )
+    }
+    val title = if (slot == "AM") "Bản tin hộp thư buổi sáng" else "Bản tin hộp thư buổi tối"
+    entry.aiTextHelper().generateDailyBriefing(summaries, prefs.aiProvider, prefs.kiloModelId)
+      .onSuccess { text ->
+        entry.prefs().setLastBriefingSlotKey(slotKey)
+        MailSyncScheduler.notifyDailyBriefing(applicationContext, title, text.trim())
+      }
   }
 }

@@ -398,6 +398,51 @@ class EngineAndProvidersTest {
     assertTrue(timedOut)
   }
 
+  @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+  @Test
+  fun runStreamWithIdleTimeoutPreservesFlowEmitInvariantAndFailover() = runTest {
+    val emitted = mutableListOf<String>()
+    flow {
+      try {
+        runStreamWithIdleTimeout(
+          idleTimeoutMs = 3_000L,
+          thinkingOnlyTimeoutMs = null,
+          pollIntervalMs = 500L,
+          nowMs = { currentTime },
+        ) { onChunkActivity, onVisibleOutput ->
+          onChunkActivity()
+          onVisibleOutput()
+          emit("chunk-1")
+          delay(1_000L)
+          onChunkActivity()
+          emit("chunk-2")
+        }
+      } catch (_: TimeoutException) {
+        emit("fallback")
+      }
+    }.collect { emitted.add(it) }
+    assertEquals(listOf("chunk-1", "chunk-2"), emitted)
+
+    // Verify idle timeout throws TimeoutException so caller inside flow{} can emit failover event.
+    val failoverEmitted = mutableListOf<String>()
+    flow {
+      try {
+        runStreamWithIdleTimeout(
+          idleTimeoutMs = 2_000L,
+          thinkingOnlyTimeoutMs = null,
+          pollIntervalMs = 500L,
+          nowMs = { currentTime },
+        ) { _, _ ->
+          delay(10_000L)
+          emit("should-not-emit")
+        }
+      } catch (_: TimeoutException) {
+        emit("fallback-ok")
+      }
+    }.collect { failoverEmitted.add(it) }
+    assertEquals(listOf("fallback-ok"), failoverEmitted)
+  }
+
   @Test
   fun kiloChunkParserSplitsThinkTagsAcrossChunksWithoutDelayingNormalText() {
     val parser = KiloChunkParser()

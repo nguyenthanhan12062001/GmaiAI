@@ -16,6 +16,7 @@ import com.nexo.mailai.core.model.ChatFolder
 import com.nexo.mailai.core.model.ChatMessage
 import com.nexo.mailai.core.model.MailAccount
 import com.nexo.mailai.core.model.PendingAction
+import com.nexo.mailai.core.model.PromptTemplate
 import com.nexo.mailai.core.model.QueuedUserMessage
 import com.nexo.mailai.core.model.SearchDepth
 import com.nexo.mailai.core.model.SideQuestionEntry
@@ -84,6 +85,8 @@ data class AssistantUiState(
   val showCacheBadge: Boolean = true,
   val autoCompactTokens: Int = 0,
   val activeBreakdown: ContextBreakdown? = null,
+  val promptTemplates: List<PromptTemplate> = emptyList(),
+  val dismissedErrorMessageIds: Set<String> = emptySet(),
 )
 
 sealed interface AssistantUiEvent {
@@ -168,6 +171,10 @@ sealed interface AssistantUiEvent {
   data class AddContextChip(val chip: ContextAttachmentChip) : AssistantUiEvent
   data class RemoveContextChip(val id: String) : AssistantUiEvent
   data object CompactConversation : AssistantUiEvent
+  data class SelectMessageVariant(val messageId: String, val index: Int) : AssistantUiEvent
+  data class DismissMessageError(val messageId: String) : AssistantUiEvent
+  data class SavePromptTemplate(val id: String?, val title: String, val content: String) : AssistantUiEvent
+  data class DeletePromptTemplate(val id: String) : AssistantUiEvent
 }
 
 sealed interface AssistantEffect {
@@ -188,6 +195,7 @@ class AssistantViewModel @Inject constructor(
 ) : ViewModel() {
 
   private val activeConversationId = MutableStateFlow<String?>(null)
+  private val composerDraftsByConvId = mutableMapOf<String, String>()
   private val _uiState = MutableStateFlow(AssistantUiState())
   val uiState: StateFlow<AssistantUiState> = _uiState.asStateFlow()
 
@@ -195,6 +203,16 @@ class AssistantViewModel @Inject constructor(
   val effects = _effects.receiveAsFlow()
 
   private fun currentAccountId(): String = authRepository.activeAccount.value?.accountId ?: GUEST_ACCOUNT_ID
+
+  private fun saveCurrentDraftAndLoad(nextConvId: String?) {
+    val prevId = activeConversationId.value
+    if (prevId != null) {
+      val txt = _uiState.value.composerText
+      if (txt.isBlank()) composerDraftsByConvId.remove(prevId) else composerDraftsByConvId[prevId] = txt
+    }
+    val restored = nextConvId?.let { composerDraftsByConvId[it] }.orEmpty()
+    _uiState.update { it.copy(composerText = restored) }
+  }
 
   init {
     viewModelScope.launch {
@@ -321,6 +339,14 @@ class AssistantViewModel @Inject constructor(
 
     viewModelScope.launch {
       authRepository.activeAccount.flatMapLatest { acc ->
+        repository.observePromptTemplates(acc?.accountId ?: GUEST_ACCOUNT_ID)
+      }.collect { templates ->
+        _uiState.update { it.copy(promptTemplates = templates) }
+      }
+    }
+
+    viewModelScope.launch {
+      authRepository.activeAccount.flatMapLatest { acc ->
         if (acc == null) flowOf(emptyList())
         else mailDao.observeThreads(acc.accountId, "INBOX")
       }.collect { threads ->
@@ -364,11 +390,13 @@ class AssistantViewModel @Inject constructor(
   fun onEvent(event: AssistantUiEvent) {
     when (event) {
       is AssistantUiEvent.SelectConversation -> {
+        saveCurrentDraftAndLoad(event.id)
         activeConversationId.value = event.id
         _uiState.update { it.copy(sideQuestions = emptyList()) }
       }
       is AssistantUiEvent.OpenForThread -> viewModelScope.launch {
         val conv = runManager.createNewConversation(currentAccountId(), event.threadId, event.subject)
+        saveCurrentDraftAndLoad(conv.id)
         activeConversationId.value = conv.id
       }
       is AssistantUiEvent.SendPromptDirectly -> viewModelScope.launch {
@@ -380,6 +408,7 @@ class AssistantViewModel @Inject constructor(
       }
       AssistantUiEvent.NewConversation -> viewModelScope.launch {
         val conv = runManager.createNewConversation(currentAccountId())
+        saveCurrentDraftAndLoad(conv.id)
         activeConversationId.value = conv.id
         _uiState.update { it.copy(sideQuestions = emptyList(), isIncognitoActive = false) }
       }
@@ -387,6 +416,7 @@ class AssistantViewModel @Inject constructor(
         val stateNow = _uiState.value
         val activeModel = if (stateNow.selectedProvider == AiProviderId.KILO_FREE) stateNow.selectedKiloModelId else GEMINI_PRIMARY_MODEL
         val conv = runManager.createIncognitoConversation(currentAccountId(), stateNow.selectedProvider, activeModel)
+        saveCurrentDraftAndLoad(conv.id)
         activeConversationId.value = conv.id
         _uiState.update {
           it.copy(
@@ -474,7 +504,12 @@ class AssistantViewModel @Inject constructor(
       }
       is AssistantUiEvent.SetDrawerFilterChip -> _uiState.update { it.copy(drawerFilterChip = event.chip) }
       is AssistantUiEvent.SetDrawerFolder -> _uiState.update { it.copy(drawerSelectedFolder = event.folder) }
-      is AssistantUiEvent.UpdateComposerText -> _uiState.update { it.copy(composerText = event.text) }
+      is AssistantUiEvent.UpdateComposerText -> {
+        activeConversationId.value?.let { cid ->
+          if (event.text.isBlank()) composerDraftsByConvId.remove(cid) else composerDraftsByConvId[cid] = event.text
+        }
+        _uiState.update { it.copy(composerText = event.text) }
+      }
       AssistantUiEvent.ImprovePrompt -> _uiState.update {
         val hasThread = !it.activeConversation?.attachedThreadId.isNullOrBlank()
         it.copy(composerText = PromptImprover.improve(it.composerText, hasThread))
@@ -636,6 +671,28 @@ class AssistantViewModel @Inject constructor(
           .onSuccess { _effects.trySend(AssistantEffect.Snackbar("Đã nén lịch sử để tiết kiệm token.")) }
           .onFailure { err -> _effects.trySend(AssistantEffect.Snackbar(err.message ?: "Không nén được lịch sử.")) }
       }
+      is AssistantUiEvent.SelectMessageVariant -> {
+        val convId = activeConversationId.value ?: return
+        runManager.selectMessageVariant(convId, event.messageId, event.index)
+      }
+      is AssistantUiEvent.DismissMessageError -> {
+        _uiState.update { it.copy(dismissedErrorMessageIds = it.dismissedErrorMessageIds + event.messageId) }
+      }
+      is AssistantUiEvent.SavePromptTemplate -> viewModelScope.launch {
+        repository.upsertPromptTemplate(
+          PromptTemplate(
+            id = event.id ?: safeId("pt_${System.nanoTime()}"),
+            accountId = currentAccountId(),
+            title = event.title,
+            content = event.content,
+            updatedAtMs = System.currentTimeMillis(),
+          ),
+        )
+        _effects.trySend(AssistantEffect.Snackbar("Đã lưu prompt mẫu."))
+      }
+      is AssistantUiEvent.DeletePromptTemplate -> viewModelScope.launch {
+        repository.deletePromptTemplate(event.id)
+      }
     }
   }
 
@@ -663,6 +720,7 @@ class AssistantViewModel @Inject constructor(
       val convId = activeConversationId.value ?: runManager.createNewConversation(accId).id.also {
         activeConversationId.value = it
       }
+      composerDraftsByConvId.remove(convId)
       _uiState.update { it.copy(composerText = "", contextChips = emptyList()) }
       runManager.sendOrQueue(convId, accId, augmented, steerImmediately)
     }

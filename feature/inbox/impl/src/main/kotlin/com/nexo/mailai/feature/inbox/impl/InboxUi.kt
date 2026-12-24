@@ -4,6 +4,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,11 +30,13 @@ import androidx.compose.material.icons.automirrored.outlined.Label
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MarkEmailRead
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.AllInbox
@@ -51,10 +54,12 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -81,6 +86,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.nexo.mailai.core.common.FollowUpState
+import com.nexo.mailai.core.common.MailSafetyRules
 import com.nexo.mailai.core.common.formatMailTimestamp
 import com.nexo.mailai.core.designsystem.EmptyStateView
 import com.nexo.mailai.core.designsystem.MailAiDrawerPillItem
@@ -322,6 +329,32 @@ fun InboxScreen(
     else -> state.selectedFolder.titleVi
   }
 
+  val accountEmail = state.activeAccount?.email.orEmpty()
+  val followUpByThreadId = remember(state.threads, accountEmail) {
+    state.threads.mapNotNull { t ->
+      val hasPromo = "CATEGORY_PROMOTIONS" in t.labelIds || "CATEGORY_SOCIAL" in t.labelIds
+      val status = MailSafetyRules.classifyFollowUp(
+        lastSenderEmail = t.senderEmail,
+        accountEmail = accountEmail,
+        lastTimestampMs = t.timestampMs,
+        hasUnsubscribe = hasPromo,
+      )
+      status?.let { t.threadId to it }
+    }.toMap()
+  }
+  val needsReplyCount = remember(followUpByThreadId) { followUpByThreadId.values.count { it == FollowUpState.NEEDS_REPLY } }
+  val awaitingReplyCount = remember(followUpByThreadId) { followUpByThreadId.values.count { it == FollowUpState.AWAITING_REPLY } }
+  val visibleThreads = remember(state.threads, state.followUpFilter, followUpByThreadId) {
+    val filter = state.followUpFilter ?: return@remember state.threads
+    state.threads.filter { followUpByThreadId[it.threadId] == filter }
+  }
+  val showNlSearchHelper = remember(state.searchQuery, state.translatedGmailQuery, state.nlQueryError, state.isTranslatingQuery) {
+    state.isTranslatingQuery ||
+      state.translatedGmailQuery != null ||
+      state.nlQueryError != null ||
+      MailSafetyRules.looksLikeNaturalLanguageQuery(state.searchQuery)
+  }
+
   Box(modifier = modifier.fillMaxSize()) {
     if (state.activeAccount == null) {
       EmptyStateView(
@@ -375,8 +408,119 @@ fun InboxScreen(
               text = sectionTitle,
               style = MaterialTheme.typography.labelMedium,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
-              modifier = Modifier.padding(start = 18.dp, end = 18.dp, top = 6.dp, bottom = 10.dp),
+              modifier = Modifier.padding(start = 18.dp, end = 18.dp, top = 6.dp, bottom = 6.dp),
             )
+          }
+
+          // G7 Natural-Language Gmail Search chip & editable translated query card
+          if (showNlSearchHelper) {
+            item(key = "nl_search_helper") {
+              var editableQuery by remember(state.translatedGmailQuery) {
+                mutableStateOf(state.translatedGmailQuery.orEmpty())
+              }
+              Column(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                if (state.translatedGmailQuery == null) {
+                  Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AssistChip(
+                      onClick = { onEvent(InboxUiEvent.TranslateNaturalSearch) },
+                      enabled = !state.isTranslatingQuery,
+                      leadingIcon = {
+                        if (state.isTranslatingQuery) {
+                          CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                        } else {
+                          Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp), tint = MailAiPalette.MintBadge)
+                        }
+                      },
+                      label = { Text(if (state.isTranslatingQuery) "Đang hiểu câu hỏi…" else "Hiểu theo AI") },
+                      modifier = Modifier.testTag("inbox_nl_search_chip"),
+                    )
+                    state.nlQueryError?.let { err ->
+                      Text(err, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                    }
+                  }
+                } else {
+                  Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth().testTag("inbox_nl_query_card"),
+                  ) {
+                    Column(
+                      modifier = Modifier.padding(12.dp),
+                      verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                      Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Cú pháp Gmail đề xuất", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSecondaryContainer, modifier = Modifier.weight(1f))
+                        IconButton(onClick = { onEvent(InboxUiEvent.ClearTranslatedQuery) }) {
+                          Icon(Icons.Filled.Close, contentDescription = "Đóng gợi ý tìm kiếm")
+                        }
+                      }
+                      OutlinedTextField(
+                        value = editableQuery,
+                        onValueChange = { editableQuery = it },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("inbox_nl_query_input"),
+                      )
+                      Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                          onClick = { onEvent(InboxUiEvent.ApplyTranslatedQuery(editableQuery)) },
+                          enabled = editableQuery.isNotBlank(),
+                          modifier = Modifier.testTag("inbox_nl_query_apply"),
+                        ) {
+                          Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(16.dp))
+                          Spacer(Modifier.width(6.dp))
+                          Text("Tìm kiếm")
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          // G6 Follow-up filter chips
+          if (state.searchQuery.isBlank() && (needsReplyCount > 0 || awaitingReplyCount > 0 || state.followUpFilter != null)) {
+            item(key = "followup_filter_chips") {
+              Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .horizontalScroll(rememberScrollState())
+                  .padding(horizontal = 16.dp, vertical = 4.dp),
+              ) {
+                FilterChip(
+                  selected = state.followUpFilter == null,
+                  onClick = { onEvent(InboxUiEvent.SetFollowUpFilter(null)) },
+                  label = { Text("Tất cả") },
+                  modifier = Modifier.testTag("followup_chip_all"),
+                )
+                FilterChip(
+                  selected = state.followUpFilter == FollowUpState.NEEDS_REPLY,
+                  onClick = {
+                    val next = if (state.followUpFilter == FollowUpState.NEEDS_REPLY) null else FollowUpState.NEEDS_REPLY
+                    onEvent(InboxUiEvent.SetFollowUpFilter(next))
+                  },
+                  label = { Text("Cần trả lời ($needsReplyCount)") },
+                  modifier = Modifier.testTag("followup_chip_needs_reply"),
+                )
+                FilterChip(
+                  selected = state.followUpFilter == FollowUpState.AWAITING_REPLY,
+                  onClick = {
+                    val next = if (state.followUpFilter == FollowUpState.AWAITING_REPLY) null else FollowUpState.AWAITING_REPLY
+                    onEvent(InboxUiEvent.SetFollowUpFilter(next))
+                  },
+                  label = { Text("Chờ phản hồi ($awaitingReplyCount)") },
+                  modifier = Modifier.testTag("followup_chip_awaiting_reply"),
+                )
+              }
+            }
           }
 
           if (state.errorMessage != null) {
@@ -423,24 +567,29 @@ fun InboxScreen(
             }
           }
 
-          if (state.threads.isEmpty() && !state.isRefreshing) {
+          if (visibleThreads.isEmpty() && !state.isRefreshing) {
             item(key = "empty") {
               Box(modifier = Modifier.fillParentMaxHeight(0.65f)) {
                 EmptyStateView(
                   icon = Icons.Outlined.Inbox,
-                  title = "Không có thư trong $sectionTitle",
+                  title = if (state.followUpFilter != null) {
+                    "Không có thư nào thuộc mục ${state.followUpFilter.labelVi}"
+                  } else {
+                    "Không có thư trong $sectionTitle"
+                  },
                   subtitle = "Kéo xuống để làm mới hoặc thử tìm kiếm khác.",
                 )
               }
             }
           } else {
             items(
-              items = state.threads,
+              items = visibleThreads,
               key = { "${it.accountId}:${it.threadId}" },
             ) { thread ->
               val isSelected = thread.threadId in state.selectedThreadIds
               SwipeableThreadRow(
                 thread = thread,
+                followUpState = followUpByThreadId[thread.threadId],
                 isSelected = isSelected,
                 selectionMode = state.isSelectionMode,
                 swipeLeft = state.swipeLeft,
@@ -545,6 +694,7 @@ private fun PromotionsRow(
 @Composable
 private fun SwipeableThreadRow(
   thread: MailThreadSummary,
+  followUpState: FollowUpState? = null,
   isSelected: Boolean = false,
   selectionMode: Boolean = false,
   swipeLeft: SwipeAction,
@@ -663,6 +813,28 @@ private fun SwipeableThreadRow(
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
         )
+        if (followUpState != null) {
+          Spacer(Modifier.height(4.dp))
+          Surface(
+            color = if (followUpState == FollowUpState.NEEDS_REPLY) {
+              MaterialTheme.colorScheme.tertiaryContainer
+            } else {
+              MaterialTheme.colorScheme.secondaryContainer
+            },
+            shape = RoundedCornerShape(8.dp),
+          ) {
+            Text(
+              text = followUpState.labelVi,
+              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+              color = if (followUpState == FollowUpState.NEEDS_REPLY) {
+                MaterialTheme.colorScheme.onTertiaryContainer
+              } else {
+                MaterialTheme.colorScheme.onSecondaryContainer
+              },
+              modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+            )
+          }
+        }
       }
       IconButton(
         onClick = onToggleStar,

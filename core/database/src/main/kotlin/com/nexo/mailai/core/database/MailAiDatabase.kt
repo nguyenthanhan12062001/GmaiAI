@@ -46,8 +46,10 @@ import javax.inject.Singleton
     ChatFolderEntity::class,
     UsageStatEntity::class,
     UsageEventEntity::class,
+    ThreadAiCacheEntity::class,
+    PromptTemplateEntity::class,
   ],
-  version = 6,
+  version = 7,
   exportSchema = false,
 )
 abstract class MailAiDatabase : RoomDatabase() {
@@ -61,6 +63,8 @@ abstract class MailAiDatabase : RoomDatabase() {
   abstract fun chatFolderDao(): ChatFolderDao
   abstract fun usageStatDao(): UsageStatDao
   abstract fun usageEventDao(): UsageEventDao
+  abstract fun threadAiCacheDao(): ThreadAiCacheDao
+  abstract fun promptTemplateDao(): PromptTemplateDao
 
   companion object {
     val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -209,6 +213,40 @@ abstract class MailAiDatabase : RoomDatabase() {
         )
       }
     }
+
+    val MIGRATION_6_7 = object : Migration(6, 7) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE chat_messages ADD COLUMN variantsJson TEXT NOT NULL DEFAULT '[]'")
+        db.execSQL("ALTER TABLE chat_messages ADD COLUMN activeVariantIndex INTEGER NOT NULL DEFAULT 0")
+        db.execSQL(
+          """CREATE TABLE IF NOT EXISTS thread_ai_cache (
+            accountId TEXT NOT NULL,
+            threadId TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            lastMessageKey TEXT NOT NULL,
+            payloadJson TEXT NOT NULL,
+            updatedAtMs INTEGER NOT NULL,
+            PRIMARY KEY(accountId, threadId, kind)
+          )""".trimIndent(),
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS index_thread_ai_cache_accountId_updatedAtMs ON thread_ai_cache (accountId, updatedAtMs)",
+        )
+        db.execSQL(
+          """CREATE TABLE IF NOT EXISTS prompt_templates (
+            id TEXT NOT NULL PRIMARY KEY,
+            accountId TEXT NOT NULL,
+            title TEXT NOT NULL,
+            content TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'general',
+            updatedAtMs INTEGER NOT NULL
+          )""".trimIndent(),
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS index_prompt_templates_accountId_updatedAtMs ON prompt_templates (accountId, updatedAtMs)",
+        )
+      }
+    }
   }
 }
 
@@ -247,6 +285,10 @@ class UserPreferencesDataSource @Inject constructor(
     val DEFER_TOOLS = booleanPreferencesKey("defer_tools")
     val AUTO_COMPACT_TOKENS = intPreferencesKey("auto_compact_tokens")
     val LAST_NOTIFIED_THREAD_IDS = stringSetPreferencesKey("last_notified_thread_ids")
+    val DAILY_BRIEFING_ENABLED = booleanPreferencesKey("daily_briefing_enabled")
+    val DAILY_BRIEFING_MORNING_HOUR = intPreferencesKey("daily_briefing_morning_hour")
+    val DAILY_BRIEFING_EVENING_HOUR = intPreferencesKey("daily_briefing_evening_hour")
+    val LAST_BRIEFING_SLOT_KEY = stringPreferencesKey("last_briefing_slot_key")
   }
 
   private val prefsJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
@@ -286,6 +328,9 @@ class UserPreferencesDataSource @Inject constructor(
       showCacheBadge = p[Keys.SHOW_CACHE_BADGE] ?: true,
       deferTools = p[Keys.DEFER_TOOLS] ?: true,
       autoCompactTokens = p[Keys.AUTO_COMPACT_TOKENS] ?: 0,
+      dailyBriefingEnabled = p[Keys.DAILY_BRIEFING_ENABLED] ?: false,
+      dailyBriefingMorningHour = p[Keys.DAILY_BRIEFING_MORNING_HOUR] ?: 8,
+      dailyBriefingEveningHour = p[Keys.DAILY_BRIEFING_EVENING_HOUR] ?: 20,
     )
   }
 
@@ -417,6 +462,20 @@ class UserPreferencesDataSource @Inject constructor(
   }
 
   val notifiedThreadIds: Flow<Set<String>> = context.mailAiDataStore.data.map { it[Keys.LAST_NOTIFIED_THREAD_IDS] ?: emptySet() }
+
+  suspend fun setDailyBriefingSettings(enabled: Boolean, morningHour: Int, eveningHour: Int) {
+    context.mailAiDataStore.edit {
+      it[Keys.DAILY_BRIEFING_ENABLED] = enabled
+      it[Keys.DAILY_BRIEFING_MORNING_HOUR] = morningHour.coerceIn(5, 11)
+      it[Keys.DAILY_BRIEFING_EVENING_HOUR] = eveningHour.coerceIn(17, 23)
+    }
+  }
+
+  val lastBriefingSlotKey: Flow<String?> = context.mailAiDataStore.data.map { it[Keys.LAST_BRIEFING_SLOT_KEY] }
+
+  suspend fun setLastBriefingSlotKey(slotKey: String) {
+    context.mailAiDataStore.edit { it[Keys.LAST_BRIEFING_SLOT_KEY] = slotKey }
+  }
 }
 
 @Module
@@ -432,6 +491,7 @@ object DatabaseModule {
         MailAiDatabase.MIGRATION_3_4,
         MailAiDatabase.MIGRATION_4_5,
         MailAiDatabase.MIGRATION_5_6,
+        MailAiDatabase.MIGRATION_6_7,
       )
       .fallbackToDestructiveMigrationOnDowngrade(dropAllTables = true)
       .build()
@@ -446,4 +506,6 @@ object DatabaseModule {
   @Provides fun provideChatFolderDao(db: MailAiDatabase): ChatFolderDao = db.chatFolderDao()
   @Provides fun provideUsageStatDao(db: MailAiDatabase): UsageStatDao = db.usageStatDao()
   @Provides fun provideUsageEventDao(db: MailAiDatabase): UsageEventDao = db.usageEventDao()
+  @Provides fun provideThreadAiCacheDao(db: MailAiDatabase): ThreadAiCacheDao = db.threadAiCacheDao()
+  @Provides fun providePromptTemplateDao(db: MailAiDatabase): PromptTemplateDao = db.promptTemplateDao()
 }

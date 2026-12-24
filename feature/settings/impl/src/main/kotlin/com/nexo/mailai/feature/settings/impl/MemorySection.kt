@@ -12,9 +12,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -25,18 +29,24 @@ import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Upload
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Psychology
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -48,16 +58,21 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.nexo.mailai.core.designsystem.MailAiPalette
 import com.nexo.mailai.core.model.AiMemoryItem
 
-@OptIn(ExperimentalLayoutApi::class)
+/**
+ * Compact summary card shown inside Accordion Group 2 (AI & Memory).
+ * Shows toggles, active/total stats, top 3 pinned/recent memories, and opens a full ModalBottomSheet.
+ */
 @Composable
-internal fun MemorySettingsCard(
+internal fun MemorySummaryBlock(
   memories: List<AiMemoryItem>,
   memoryEnabled: Boolean,
   showTodoPill: Boolean,
   activeAccountEmail: String?,
   hasActiveAccount: Boolean,
+  highlighted: Boolean,
   onToggleMemoryEnabled: (Boolean) -> Unit,
   onToggleShowTodoPill: (Boolean) -> Unit,
   onUpsertMemory: (AiMemoryItem) -> Unit,
@@ -69,7 +84,132 @@ internal fun MemorySettingsCard(
   onExportToUri: (Uri) -> Unit,
   onImportFromUri: (Uri) -> Unit,
 ) {
-  var showAll by remember { mutableStateOf(false) }
+  var showSheet by remember { mutableStateOf(false) }
+
+  val activeCount = remember(memories) { memories.count { it.isEnabled } }
+  val pinnedCount = remember(memories) { memories.count { it.isPinned } }
+  val topMemories = remember(memories) {
+    memories
+      .sortedWith(compareByDescending<AiMemoryItem> { it.isPinned }.thenByDescending { it.isEnabled }.thenByDescending { it.updatedAtMs })
+      .take(3)
+  }
+
+  SettingsItemBlock(
+    highlighted = highlighted,
+    title = "Trí nhớ cá nhân & Tác vụ",
+    subtitle = "$activeCount đang bật · ${memories.size} mục${if (pinnedCount > 0) " · $pinnedCount ghim" else ""} (tối đa 400)",
+  ) {
+    SettingsSwitchRow(
+      label = "Thanh tiến độ công việc nổi",
+      description = "Hiện viên thuốc theo dõi bước AI đang xử lý trên ô nhập chat.",
+      checked = showTodoPill,
+      onCheckedChange = onToggleShowTodoPill,
+      switchTestTag = "settings_todo_pill_switch",
+    )
+    SettingsSwitchRow(
+      label = "Ghi nhớ sở thích & ngữ cảnh",
+      description = "Lưu cục bộ theo từng tài khoản Gmail (giọng văn, chữ ký, VIP).",
+      checked = memoryEnabled,
+      onCheckedChange = onToggleMemoryEnabled,
+      switchTestTag = "settings_memory_enabled_switch",
+    )
+
+    if (topMemories.isNotEmpty()) {
+      HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+      Text(
+        text = "Ghi nhớ quan trọng gần nhất",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+      topMemories.forEach { mem ->
+        Surface(
+          shape = RoundedCornerShape(10.dp),
+          color = MaterialTheme.colorScheme.surfaceContainer,
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+          ) {
+            if (mem.isPinned) {
+              Icon(
+                imageVector = Icons.Filled.PushPin,
+                contentDescription = "Đã ghim",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(14.dp),
+              )
+              Spacer(Modifier.width(6.dp))
+            }
+            Text(
+              text = mem.content,
+              style = MaterialTheme.typography.bodySmall,
+              color = if (mem.isEnabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+              text = mem.folder.ifBlank { mem.category },
+              style = MaterialTheme.typography.labelSmall,
+              color = if (mem.isEnabled) MailAiPalette.MintBadge else MaterialTheme.colorScheme.onSurfaceVariant,
+              maxLines = 1,
+            )
+          }
+        }
+      }
+    } else {
+      Text(
+        text = "Chưa có ghi nhớ nào. Thêm sở thích, văn phong hoặc danh bạ VIP để AI hiểu bạn hơn.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+    }
+
+    SettingsSummarySheetAction(
+      buttonLabel = "Quản lý trí nhớ & Tác vụ (${memories.size})",
+      icon = Icons.Rounded.Psychology,
+      testTag = "memory_open_sheet_button",
+      onClick = { showSheet = true },
+    )
+  }
+
+  if (showSheet) {
+    MemoryManagerBottomSheet(
+      memories = memories,
+      activeAccountEmail = activeAccountEmail,
+      hasActiveAccount = hasActiveAccount,
+      onDismiss = { showSheet = false },
+      onUpsertMemory = onUpsertMemory,
+      onToggleItemEnabled = onToggleItemEnabled,
+      onToggleItemPinned = onToggleItemPinned,
+      onDeleteMemory = onDeleteMemory,
+      onConsolidate = onConsolidate,
+      onClearAll = onClearAll,
+      onExportToUri = onExportToUri,
+      onImportFromUri = onImportFromUri,
+    )
+  }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun MemoryManagerBottomSheet(
+  memories: List<AiMemoryItem>,
+  activeAccountEmail: String?,
+  hasActiveAccount: Boolean,
+  onDismiss: () -> Unit,
+  onUpsertMemory: (AiMemoryItem) -> Unit,
+  onToggleItemEnabled: (String, Boolean) -> Unit,
+  onToggleItemPinned: (String, Boolean) -> Unit,
+  onDeleteMemory: (String) -> Unit,
+  onConsolidate: () -> Unit,
+  onClearAll: () -> Unit,
+  onExportToUri: (Uri) -> Unit,
+  onImportFromUri: (Uri) -> Unit,
+) {
+  val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+  var query by remember { mutableStateOf("") }
   var editing by remember { mutableStateOf<AiMemoryItem?>(null) }
   var creatingNew by remember { mutableStateOf(false) }
   var confirmClearAll by remember { mutableStateOf(false) }
@@ -79,7 +219,6 @@ internal fun MemorySettingsCard(
   ) { uri ->
     if (uri != null) onExportToUri(uri)
   }
-
   val importLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.OpenDocument(),
   ) { uri ->
@@ -87,52 +226,46 @@ internal fun MemorySettingsCard(
   }
 
   val activeCount = remember(memories) { memories.count { it.isEnabled } }
-  val visibleMemories = remember(memories, showAll) {
-    if (showAll) memories else memories.take(6)
+  val filteredMemories = remember(memories, query) {
+    val norm = SettingsSearchCatalog.normalize(query)
+    if (norm.isEmpty()) memories
+    else memories.filter { mem ->
+      SettingsSearchCatalog.normalize("${mem.content} ${mem.folder} ${mem.category} ${mem.keywords}").contains(norm)
+    }
   }
 
-  Surface(
-    color = MaterialTheme.colorScheme.surfaceContainer,
-    shape = RoundedCornerShape(18.dp),
-    modifier = Modifier.fillMaxWidth(),
+  ModalBottomSheet(
+    onDismissRequest = onDismiss,
+    sheetState = sheetState,
+    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
   ) {
-    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-      Text(
-        text = "Trí nhớ cá nhân & Tác vụ ($activeCount hoạt động / ${memories.size} mục · tối đa 400)",
-        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-        color = MaterialTheme.colorScheme.primary,
-      )
-
-      Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .navigationBarsPadding()
+        .padding(horizontal = 16.dp)
+        .padding(bottom = 16.dp),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth(),
+      ) {
         Column(modifier = Modifier.weight(1f)) {
-          Text("Thanh tiến độ công việc nổi", style = MaterialTheme.typography.bodyMedium)
           Text(
-            text = "Hiện viên thuốc theo dõi các bước AI đang xử lý phía trên ô nhập chat.",
+            text = "Trí nhớ cá nhân & Tác vụ",
+            style = MaterialTheme.typography.titleLarge,
+            color = MaterialTheme.colorScheme.onSurface,
+          )
+          Text(
+            text = "$activeCount hoạt động / ${memories.size} mục · tối đa 400",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
         }
-        Switch(
-          checked = showTodoPill,
-          onCheckedChange = onToggleShowTodoPill,
-          modifier = Modifier.testTag("settings_todo_pill_switch"),
-        )
-      }
-
-      Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.weight(1f)) {
-          Text("Ghi nhớ sở thích & ngữ cảnh", style = MaterialTheme.typography.bodyMedium)
-          Text(
-            text = "Lưu cục bộ theo từng tài khoản Gmail (giọng văn, chữ ký, VIP).",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
+        IconButton(onClick = onDismiss) {
+          Icon(Icons.Rounded.Close, contentDescription = "Đóng")
         }
-        Switch(
-          checked = memoryEnabled,
-          onCheckedChange = onToggleMemoryEnabled,
-          modifier = Modifier.testTag("settings_memory_enabled_switch"),
-        )
       }
 
       FlowRow(
@@ -160,7 +293,7 @@ internal fun MemorySettingsCard(
         ) {
           Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
           Spacer(Modifier.width(4.dp))
-          Text("Sao lưu JSON")
+          Text("Sao lưu")
         }
         OutlinedButton(
           enabled = hasActiveAccount,
@@ -182,78 +315,119 @@ internal fun MemorySettingsCard(
         }
       }
 
-      if (memories.isNotEmpty()) {
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        visibleMemories.forEach { mem ->
-          Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            modifier = Modifier
-              .fillMaxWidth()
-              .clickable { editing = mem },
-          ) {
-            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-              Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Text(
-                  text = buildString {
-                    append(mem.folder.ifBlank { mem.category })
-                    if (mem.triggerOnly) append(" · Chỉ theo từ khóa")
-                    if (!mem.isEnabled) append(" · Đang tắt")
-                  },
-                  style = MaterialTheme.typography.labelSmall,
-                  color = if (mem.isEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis,
-                  modifier = Modifier.weight(1f),
-                )
-                IconButton(onClick = { onToggleItemPinned(mem.id, !mem.isPinned) }) {
-                  Icon(
-                    imageVector = if (mem.isPinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
-                    contentDescription = if (mem.isPinned) "Bỏ ghim ghi nhớ" else "Ghim ghi nhớ",
-                    tint = if (mem.isPinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(18.dp),
+      if (memories.size > 3) {
+        OutlinedTextField(
+          value = query,
+          onValueChange = { query = it },
+          placeholder = { Text("Lọc ghi nhớ theo nội dung, nhóm, từ khóa…") },
+          leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+          singleLine = true,
+          shape = RoundedCornerShape(14.dp),
+          modifier = Modifier.fillMaxWidth(),
+        )
+      }
+
+      HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+      if (filteredMemories.isEmpty()) {
+        Column(
+          horizontalAlignment = Alignment.CenterHorizontally,
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 28.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.Psychology,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(32.dp),
+          )
+          Text(
+            text = if (query.isBlank()) "Chưa có ghi nhớ nào" else "Không tìm thấy ghi nhớ phù hợp",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+      } else {
+        LazyColumn(
+          modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = 380.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          items(filteredMemories, key = { it.id }) { mem ->
+            Surface(
+              shape = RoundedCornerShape(14.dp),
+              color = MaterialTheme.colorScheme.surfaceContainer,
+              modifier = Modifier
+                .fillMaxWidth()
+                .clickable { editing = mem },
+            ) {
+              Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                  Text(
+                    text = buildString {
+                      append(mem.folder.ifBlank { mem.category })
+                      if (mem.triggerOnly) append(" · Chỉ theo từ khóa")
+                      if (!mem.isEnabled) append(" · Đang tắt")
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (mem.isEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                  )
+                  IconButton(onClick = { onToggleItemPinned(mem.id, !mem.isPinned) }) {
+                    Icon(
+                      imageVector = if (mem.isPinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
+                      contentDescription = if (mem.isPinned) "Bỏ ghim ghi nhớ" else "Ghim ghi nhớ",
+                      tint = if (mem.isPinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                      modifier = Modifier.size(18.dp),
+                    )
+                  }
+                  Switch(
+                    checked = mem.isEnabled,
+                    onCheckedChange = { onToggleItemEnabled(mem.id, it) },
                   )
                 }
-                Switch(
-                  checked = mem.isEnabled,
-                  onCheckedChange = { onToggleItemEnabled(mem.id, it) },
-                )
-              }
-              Text(
-                text = mem.content,
-                style = MaterialTheme.typography.bodySmall,
-                color = if (mem.isEnabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-              )
-              if (mem.keywords.isNotBlank()) {
                 Text(
-                  text = "Từ khóa: ${mem.keywords}",
-                  style = MaterialTheme.typography.labelSmall,
-                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  text = mem.content,
+                  style = MaterialTheme.typography.bodySmall,
+                  color = if (mem.isEnabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-              }
-              Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
-                IconButton(onClick = { editing = mem }) {
-                  Icon(Icons.Outlined.Edit, contentDescription = "Sửa ghi nhớ", modifier = Modifier.size(18.dp))
+                if (mem.keywords.isNotBlank()) {
+                  Text(
+                    text = "Từ khóa: ${mem.keywords}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
                 }
-                IconButton(onClick = { onDeleteMemory(mem.id) }) {
-                  Icon(Icons.Filled.DeleteOutline, contentDescription = "Xóa ghi nhớ", modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
+                Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
+                  IconButton(onClick = { editing = mem }) {
+                    Icon(Icons.Outlined.Edit, contentDescription = "Sửa ghi nhớ", modifier = Modifier.size(18.dp))
+                  }
+                  IconButton(onClick = { onDeleteMemory(mem.id) }) {
+                    Icon(
+                      Icons.Filled.DeleteOutline,
+                      contentDescription = "Xóa ghi nhớ",
+                      modifier = Modifier.size(18.dp),
+                      tint = MaterialTheme.colorScheme.error,
+                    )
+                  }
                 }
               }
             }
           }
         }
+      }
+
+      if (memories.isNotEmpty()) {
+        Spacer(Modifier.height(2.dp))
         Row(
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.SpaceBetween,
+          horizontalArrangement = Arrangement.End,
           modifier = Modifier.fillMaxWidth(),
         ) {
-          if (memories.size > 6) {
-            TextButton(onClick = { showAll = !showAll }) {
-              Text(if (showAll) "Thu gọn" else "Xem tất cả (${memories.size})")
-            }
-          } else {
-            Spacer(Modifier.width(1.dp))
-          }
           TextButton(
             onClick = { confirmClearAll = true },
             modifier = Modifier.testTag("memory_clear_all_button"),
@@ -350,10 +524,11 @@ private fun MemoryEditDialog(
           singleLine = true,
           modifier = Modifier.fillMaxWidth(),
         )
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-          Text("Chỉ nạp khi khớp từ khóa", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-          Switch(checked = triggerOnly, onCheckedChange = { triggerOnly = it })
-        }
+        SettingsSwitchRow(
+          label = "Chỉ nạp khi khớp từ khóa",
+          checked = triggerOnly,
+          onCheckedChange = { triggerOnly = it },
+        )
       }
     },
     confirmButton = {

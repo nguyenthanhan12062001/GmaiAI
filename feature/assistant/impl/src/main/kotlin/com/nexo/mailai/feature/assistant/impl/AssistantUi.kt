@@ -38,14 +38,20 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Bookmarks
 import androidx.compose.material.icons.outlined.CallSplit
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.ChevronLeft
+import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Drafts
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.FormatListBulleted
+import androidx.compose.material.icons.outlined.FormatQuote
 import androidx.compose.material.icons.outlined.Forum
+import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.MailOutline
 import androidx.compose.material.icons.outlined.Menu
@@ -55,6 +61,8 @@ import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.ReceiptLong
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.TaskAlt
 import androidx.compose.material.icons.outlined.ThumbDown
@@ -64,6 +72,7 @@ import androidx.compose.material.icons.outlined.VolumeOff
 import androidx.compose.material.icons.outlined.VolumeUp
 import androidx.compose.material.icons.outlined.WbSunny
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Stop
@@ -114,6 +123,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.nexo.mailai.core.common.GUEST_ACCOUNT_ID
+import com.nexo.mailai.core.common.MailSafetyRules
 import com.nexo.mailai.core.designsystem.BodyFontFamily
 import com.nexo.mailai.core.designsystem.MailAiChatShapes
 import com.nexo.mailai.core.designsystem.MailAiPalette
@@ -277,7 +287,46 @@ fun ChatScreen(
   var showModelSheet by remember { mutableStateOf(false) }
   var showTopMenu by remember { mutableStateOf(false) }
   var showPinnedSheet by remember { mutableStateOf(false) }
+  var showSearchBar by remember { mutableStateOf(false) }
+  var searchQuery by remember { mutableStateOf("") }
+  var activeSearchMatchIdx by remember { mutableStateOf(0) }
+  var selectTextTarget by remember { mutableStateOf<String?>(null) }
+  var showPromptLibrary by remember { mutableStateOf(false) }
+  var showJumpTimeline by remember { mutableStateOf(false) }
+  var handsFreeVoiceActive by remember { mutableStateOf(false) }
+  var awaitingVoiceReplyId by remember { mutableStateOf<String?>(null) }
   var exportTarget by remember { mutableStateOf<List<ChatMessage>?>(null) }
+
+  val searchMatches = remember(displayMessages, searchQuery) {
+    val q = searchQuery.trim()
+    if (q.length < 2) emptyList()
+    else displayMessages.filter { !it.isSystemNotice && it.content.contains(q, ignoreCase = true) }.map { it.id }
+  }
+  val userMessagesForTimeline = remember(displayMessages) {
+    displayMessages.filter { it.role == MessageRole.USER && it.content.isNotBlank() }
+  }
+
+  fun startHandsFreeListening() {
+    voiceTts.startListening { spoken ->
+      if (handsFreeVoiceActive && spoken.isNotBlank()) {
+        val lastBefore = displayMessages.lastOrNull { it.role == MessageRole.ASSISTANT }?.id
+        awaitingVoiceReplyId = lastBefore ?: "__none__"
+        autoFollowBottom = true
+        onEvent(AssistantUiEvent.SendPromptDirectly(spoken))
+      }
+    }
+  }
+
+  LaunchedEffect(handsFreeVoiceActive, state.isRunning, displayMessages.lastOrNull()?.id, displayMessages.lastOrNull()?.isStreaming) {
+    if (!handsFreeVoiceActive || state.isRunning || awaitingVoiceReplyId == null) return@LaunchedEffect
+    val latest = displayMessages.lastOrNull { it.role == MessageRole.ASSISTANT && !it.isStreaming && it.content.isNotBlank() }
+    if (latest != null && latest.id != awaitingVoiceReplyId) {
+      awaitingVoiceReplyId = null
+      voiceTts.toggleSpeak(latest.id, latest.content) {
+        if (handsFreeVoiceActive) startHandsFreeListening()
+      }
+    }
+  }
 
   val modelPillLabel = remember(state.selectedProvider, state.selectedKiloModelId, state.kiloModels) {
     formatAiModelLabel(
@@ -401,6 +450,46 @@ fun ChatScreen(
               onClick = { showTopMenu = false; onEvent(AssistantUiEvent.DetachThread) },
             )
           }
+          if (displayMessages.isNotEmpty()) {
+            DropdownMenuItem(
+              text = { Text("Tìm trong hội thoại") },
+              leadingIcon = { Icon(Icons.Outlined.Search, null, modifier = Modifier.size(18.dp)) },
+              onClick = { showTopMenu = false; showSearchBar = true },
+            )
+          }
+          if (userMessagesForTimeline.size >= 3) {
+            DropdownMenuItem(
+              text = { Text("Mục lục câu hỏi (${userMessagesForTimeline.size})") },
+              leadingIcon = { Icon(Icons.Outlined.FormatListBulleted, null, modifier = Modifier.size(18.dp)) },
+              onClick = { showTopMenu = false; showJumpTimeline = true },
+            )
+          }
+          DropdownMenuItem(
+            text = { Text("Thư viện Prompt mẫu") },
+            leadingIcon = { Icon(Icons.Outlined.Bookmarks, null, modifier = Modifier.size(18.dp)) },
+            onClick = { showTopMenu = false; showPromptLibrary = true },
+          )
+          DropdownMenuItem(
+            text = { Text(if (handsFreeVoiceActive) "Tắt thoại 2 chiều" else "Chế độ thoại 2 chiều") },
+            leadingIcon = { Icon(Icons.Outlined.GraphicEq, null, modifier = Modifier.size(18.dp)) },
+            onClick = {
+              showTopMenu = false
+              if (handsFreeVoiceActive) {
+                handsFreeVoiceActive = false
+                awaitingVoiceReplyId = null
+                voiceTts.stopListening()
+                voiceTts.stopSpeaking()
+              } else {
+                val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                if (granted) {
+                  handsFreeVoiceActive = true
+                  startHandsFreeListening()
+                } else {
+                  micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+              }
+            },
+          )
           if (displayMessages.isNotEmpty() && !state.isIncognitoActive) {
             DropdownMenuItem(
               text = { Text("Xuất & chia sẻ hội thoại") },
@@ -438,7 +527,10 @@ fun ChatScreen(
               "Tắt",
               style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
               color = MaterialTheme.colorScheme.onTertiaryContainer,
-              modifier = Modifier.clickable { onEvent(AssistantUiEvent.CloseIncognito) }.padding(horizontal = 10.dp, vertical = 6.dp),
+              modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .clickable { onEvent(AssistantUiEvent.CloseIncognito) }
+                .padding(horizontal = 10.dp, vertical = 6.dp),
             )
           }
         }
@@ -465,6 +557,66 @@ fun ChatScreen(
       }
     }
 
+    if (showSearchBar) {
+      InChatSearchBar(
+        query = searchQuery,
+        matchCount = searchMatches.size,
+        activeMatchIndex = activeSearchMatchIdx.coerceIn(0, (searchMatches.size - 1).coerceAtLeast(0)),
+        onQueryChange = { q ->
+          searchQuery = q
+          activeSearchMatchIdx = 0
+          val firstId = displayMessages.firstOrNull { !it.isSystemNotice && q.trim().length >= 2 && it.content.contains(q.trim(), ignoreCase = true) }?.id
+          if (firstId != null) {
+            highlightedMessageId = firstId
+            val idx = displayMessages.indexOfFirst { it.id == firstId }
+            if (idx >= 0) scope.launch { listState.animateScrollToItem(idx) }
+          }
+        },
+        onPrev = {
+          if (searchMatches.isNotEmpty()) {
+            val next = (activeSearchMatchIdx - 1 + searchMatches.size) % searchMatches.size
+            activeSearchMatchIdx = next
+            val targetId = searchMatches[next]
+            highlightedMessageId = targetId
+            val idx = displayMessages.indexOfFirst { it.id == targetId }
+            if (idx >= 0) scope.launch { listState.animateScrollToItem(idx) }
+          }
+        },
+        onNext = {
+          if (searchMatches.isNotEmpty()) {
+            val next = (activeSearchMatchIdx + 1) % searchMatches.size
+            activeSearchMatchIdx = next
+            val targetId = searchMatches[next]
+            highlightedMessageId = targetId
+            val idx = displayMessages.indexOfFirst { it.id == targetId }
+            if (idx >= 0) scope.launch { listState.animateScrollToItem(idx) }
+          }
+        },
+        onClose = {
+          showSearchBar = false
+          searchQuery = ""
+        },
+      )
+    }
+
+    if (handsFreeVoiceActive) {
+      val label = when {
+        voiceTts.isListening -> "Đang nghe giọng nói… (nói xong tự gửi)"
+        state.isRunning -> "MailAI đang suy nghĩ…"
+        voiceTts.speakingMessageId != null -> "Đang đọc phản hồi…"
+        else -> "Chế độ thoại 2 chiều đang bật"
+      }
+      HandsFreeVoiceStrip(
+        statusLabel = label,
+        onStop = {
+          handsFreeVoiceActive = false
+          awaitingVoiceReplyId = null
+          voiceTts.stopListening()
+          voiceTts.stopSpeaking()
+        },
+      )
+    }
+
     state.stallNotice?.let { notice ->
       Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -474,7 +626,7 @@ fun ChatScreen(
       ) {
         Row(
           verticalAlignment = Alignment.CenterVertically,
-          modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+          modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
         ) {
           Text(notice, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary, modifier = Modifier.weight(1f))
           if (state.activeConversation?.providerId == AiProviderId.KILO_FREE) {
@@ -483,6 +635,7 @@ fun ChatScreen(
               style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
               color = MaterialTheme.colorScheme.primary,
               modifier = Modifier
+                .minimumInteractiveComponentSize()
                 .clickable { onEvent(AssistantUiEvent.SelectProvider(AiProviderId.GEMINI)) }
                 .padding(horizontal = 8.dp, vertical = 4.dp),
             )
@@ -569,6 +722,19 @@ fun ChatScreen(
                 val label = if (msg.role == MessageRole.USER) "Đã sao chép tin nhắn." else "Đã sao chép phản hồi."
                 onEvent(AssistantUiEvent.NotifySnackbar(label))
               },
+              onCopyPlain = {
+                clipboard.setText(AnnotatedString(MailSafetyRules.stripMarkdownForPlainText(msg.content)))
+                onEvent(AssistantUiEvent.NotifySnackbar("Đã sao chép văn bản thuần."))
+              },
+              onSelectText = { selectTextTarget = msg.content },
+              onQuoteAsk = { excerpt ->
+                val quote = "> ${excerpt.replace("\n", " ").take(220)}\n\n"
+                onEvent(AssistantUiEvent.UpdateComposerText(quote + state.composerText))
+              },
+              isErrorDismissed = msg.id in state.dismissedErrorMessageIds,
+              onDismissError = { onEvent(AssistantUiEvent.DismissMessageError(msg.id)) },
+              onSwitchToKiloAuto = { onEvent(AssistantUiEvent.SelectModel(KILO_DEFAULT_MODEL)) },
+              onSelectVariant = { idx -> onEvent(AssistantUiEvent.SelectMessageVariant(msg.id, idx)) },
               onEntityChipClick = { chip ->
                 when (chip.kind) {
                   EntityChipKind.DATE -> onEvent(AssistantUiEvent.SendPromptDirectly("Đặt lời nhắc cho ngày ${chip.value} liên quan đến nội dung trên."))
@@ -652,14 +818,45 @@ fun ChatScreen(
       enabled = state.showTodoPill,
     )
 
-    if (state.contextChips.isNotEmpty()) {
+    val attachedTid = state.activeConversation?.attachedThreadId
+    val attachedSubj = state.activeConversation?.attachedThreadSubject
+    if (!attachedTid.isNullOrBlank() || state.contextChips.isNotEmpty()) {
       Row(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         modifier = Modifier
           .fillMaxWidth()
           .horizontalScroll(rememberScrollState())
-          .padding(horizontal = 14.dp, vertical = 4.dp),
+          .padding(horizontal = 14.dp, vertical = 2.dp),
       ) {
+        if (!attachedTid.isNullOrBlank()) {
+          Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+            onClick = { onOpenThread(state.activeAccount?.accountId ?: GUEST_ACCOUNT_ID, attachedTid) },
+            modifier = Modifier.testTag("attached_thread_chip"),
+          ) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              modifier = Modifier.padding(start = 10.dp, end = 2.dp),
+            ) {
+              Icon(Icons.Outlined.MailOutline, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onPrimaryContainer)
+              Spacer(Modifier.width(4.dp))
+              Text(
+                text = (attachedSubj ?: "Email đang gắn").take(26),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+              IconButton(
+                onClick = { onEvent(AssistantUiEvent.DetachThread) },
+                modifier = Modifier.minimumInteractiveComponentSize(),
+              ) {
+                Icon(Icons.Outlined.Close, contentDescription = "Gỡ email đang gắn", modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onPrimaryContainer)
+              }
+            }
+          }
+        }
         state.contextChips.forEach { chip ->
           Surface(
             shape = RoundedCornerShape(14.dp),
@@ -667,20 +864,49 @@ fun ChatScreen(
           ) {
             Row(
               verticalAlignment = Alignment.CenterVertically,
-              modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+              modifier = Modifier.padding(start = 10.dp, end = 2.dp),
             ) {
               Text(chip.label, style = MaterialTheme.typography.labelSmall, maxLines = 1)
-              Spacer(Modifier.width(4.dp))
-              Icon(
-                Icons.Outlined.Close,
-                contentDescription = "Gỡ ngữ cảnh",
-                modifier = Modifier.size(14.dp).clickable { onEvent(AssistantUiEvent.RemoveContextChip(chip.id)) },
-              )
+              IconButton(
+                onClick = { onEvent(AssistantUiEvent.RemoveContextChip(chip.id)) },
+                modifier = Modifier.minimumInteractiveComponentSize(),
+              ) {
+                Icon(Icons.Outlined.Close, contentDescription = "Gỡ ngữ cảnh", modifier = Modifier.size(14.dp))
+              }
             }
           }
         }
       }
     }
+
+    SlashAndMentionPopup(
+      composerText = state.composerText,
+      promptTemplates = state.promptTemplates,
+      recentThreads = state.recentThreads,
+      labels = state.availableLabels,
+      onSelectSlash = { item ->
+        when (item.command) {
+          "/compact" -> {
+            onEvent(AssistantUiEvent.UpdateComposerText(""))
+            onEvent(AssistantUiEvent.CompactConversation)
+          }
+          "/incognito" -> {
+            onEvent(AssistantUiEvent.UpdateComposerText(""))
+            onEvent(AssistantUiEvent.StartIncognito)
+          }
+          else -> onEvent(AssistantUiEvent.UpdateComposerText(item.insertText))
+        }
+      },
+      onAttachThread = { tid, subj ->
+        onEvent(AssistantUiEvent.UpdateComposerText(ChatSlashCommands.replaceActiveMention(state.composerText, "")))
+        onEvent(AssistantUiEvent.AttachThread(tid, subj))
+      },
+      onSelectLabel = { lbl ->
+        onEvent(AssistantUiEvent.UpdateComposerText(ChatSlashCommands.replaceActiveMention(state.composerText, "")))
+        onEvent(AssistantUiEvent.AddContextChip(ContextAttachmentChip("lbl_$lbl", "label", "Nhãn: $lbl")))
+      },
+      onOpenPromptsManager = { showPromptLibrary = true },
+    )
 
     if (state.activeAccount != null && state.composerText.isBlank() && !state.isRunning) {
       Row(
@@ -888,6 +1114,45 @@ fun ChatScreen(
       dismissButton = { TextButton(onClick = { editingMessage = null }) { Text("Hủy") } },
     )
   }
+
+  selectTextTarget?.let { raw ->
+    SelectTextBottomSheet(
+      rawText = raw,
+      onCopyPlain = { plain ->
+        clipboard.setText(AnnotatedString(plain))
+        onEvent(AssistantUiEvent.NotifySnackbar("Đã sao chép văn bản thuần."))
+      },
+      onQuoteAsk = { excerpt ->
+        val quote = "> ${excerpt.replace("\n", " ").take(220)}\n\n"
+        onEvent(AssistantUiEvent.UpdateComposerText(quote + state.composerText))
+      },
+      onDismiss = { selectTextTarget = null },
+    )
+  }
+
+  if (showPromptLibrary) {
+    PromptLibraryBottomSheet(
+      templates = state.promptTemplates,
+      onUse = { tpl -> onEvent(AssistantUiEvent.UpdateComposerText(tpl.content)) },
+      onSave = { id, title, content -> onEvent(AssistantUiEvent.SavePromptTemplate(id, title, content)) },
+      onDelete = { id -> onEvent(AssistantUiEvent.DeletePromptTemplate(id)) },
+      onDismiss = { showPromptLibrary = false },
+    )
+  }
+
+  if (showJumpTimeline) {
+    JumpTimelineBottomSheet(
+      userMessages = userMessagesForTimeline,
+      onJump = { targetId ->
+        val idx = displayMessages.indexOfFirst { it.id == targetId }
+        if (idx >= 0) {
+          highlightedMessageId = targetId
+          scope.launch { listState.animateScrollToItem(idx) }
+        }
+      },
+      onDismiss = { showJumpTimeline = false },
+    )
+  }
 }
 
 private data class EmptyPromptCard(
@@ -1029,6 +1294,13 @@ private fun ChatMessageBubble(
   onSaveInlineDraft: (com.nexo.mailai.core.model.AiArtifact, String, String, String, String, String, List<String>) -> Unit,
   onSendInlineDraft: (com.nexo.mailai.core.model.AiArtifact, String, String, String, String, String, List<String>) -> Unit,
   onCopy: () -> Unit,
+  onCopyPlain: () -> Unit,
+  onSelectText: () -> Unit,
+  onQuoteAsk: (String) -> Unit,
+  isErrorDismissed: Boolean,
+  onDismissError: () -> Unit,
+  onSwitchToKiloAuto: () -> Unit,
+  onSelectVariant: (Int) -> Unit,
   onEntityChipClick: (SmartEntityChip) -> Unit,
   onToggleSpeak: () -> Unit,
   onRegenerate: () -> Unit,
@@ -1313,17 +1585,35 @@ private fun ChatMessageBubble(
       }
     }
 
-    if (message.errorMessage != null) {
+    if (message.errorMessage != null && !isErrorDismissed) {
+      val friendly = remember(message.errorTitle, message.errorMessage, message.providerLabel, message.isQuotaExhausted) {
+        MailSafetyRules.formatAiError(
+          rawTitle = message.errorTitle,
+          rawMessage = message.errorMessage,
+          providerLabel = message.providerLabel,
+          isQuotaExhausted = message.isQuotaExhausted,
+        )
+      }
       Surface(shape = MailAiChatShapes.RichCard, color = MaterialTheme.colorScheme.errorContainer, modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-          Text(message.errorTitle ?: "Lỗi", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold), color = MaterialTheme.colorScheme.onErrorContainer)
-          Text(message.errorMessage.orEmpty(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
-          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Text(friendly.title, style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold), color = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.weight(1f))
+            IconButton(onClick = onDismissError, modifier = Modifier.testTag("dismiss_ai_error_button")) {
+              Icon(Icons.Outlined.Close, contentDescription = "Ẩn thông báo lỗi", tint = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.size(16.dp))
+            }
+          }
+          Text(friendly.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
             if (message.isAuthError) Button(onClick = onReLogin) { Text("Đăng nhập lại") }
-            if (message.isQuotaExhausted || message.providerLabel?.contains("Kilo", ignoreCase = true) == true) {
+            if (friendly.suggestGemini) {
               Button(onClick = onSwitchToGemini) { Text("Chuyển sang Gemini") }
             }
-            TextButton(onClick = onRegenerate) { Text("Thử lại") }
+            if (friendly.suggestKiloAuto) {
+              TextButton(onClick = onSwitchToKiloAuto) { Text("Kilo Auto (Free)") }
+            }
+            if (friendly.isRetryable) {
+              TextButton(onClick = onRegenerate) { Text("Thử lại") }
+            }
           }
         }
       }
@@ -1370,6 +1660,28 @@ private fun ChatMessageBubble(
         IconButton(onClick = onRegenerate, modifier = Modifier.size(48.dp)) {
           Icon(Icons.Outlined.Refresh, contentDescription = "Tạo lại", modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
+        if (message.variants.size > 1) {
+          val curIdx = message.activeVariantIndex.coerceIn(0, message.variants.lastIndex)
+          IconButton(
+            onClick = { onSelectVariant((curIdx - 1).coerceAtLeast(0)) },
+            enabled = curIdx > 0,
+            modifier = Modifier.size(48.dp).testTag("variant_prev_button"),
+          ) {
+            Icon(Icons.Outlined.ChevronLeft, contentDescription = "Bản trả lời trước", modifier = Modifier.size(18.dp))
+          }
+          Text(
+            text = "${curIdx + 1}/${message.variants.size}",
+            style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          IconButton(
+            onClick = { onSelectVariant((curIdx + 1).coerceAtMost(message.variants.lastIndex)) },
+            enabled = curIdx < message.variants.lastIndex,
+            modifier = Modifier.size(48.dp).testTag("variant_next_button"),
+          ) {
+            Icon(Icons.Outlined.ChevronRight, contentDescription = "Bản trả lời sau", modifier = Modifier.size(18.dp))
+          }
+        }
         IconButton(onClick = onToggleSpeak, modifier = Modifier.size(48.dp)) {
           Icon(
             if (isSpeaking) Icons.Outlined.VolumeOff else Icons.Outlined.VolumeUp,
@@ -1383,6 +1695,21 @@ private fun ChatMessageBubble(
             Icon(Icons.Outlined.MoreHoriz, contentDescription = "Thao tác khác", modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
           }
           DropdownMenu(expanded = overflowOpen, onDismissRequest = { overflowOpen = false }) {
+            DropdownMenuItem(
+              text = { Text("Sao chép văn bản thuần") },
+              leadingIcon = { Icon(Icons.Outlined.ContentCopy, null, modifier = Modifier.size(18.dp)) },
+              onClick = { overflowOpen = false; onCopyPlain() },
+            )
+            DropdownMenuItem(
+              text = { Text("Chọn đoạn văn bản") },
+              leadingIcon = { Icon(Icons.Outlined.SelectAll, null, modifier = Modifier.size(18.dp)) },
+              onClick = { overflowOpen = false; onSelectText() },
+            )
+            DropdownMenuItem(
+              text = { Text("Trích dẫn hỏi tiếp") },
+              leadingIcon = { Icon(Icons.Outlined.FormatQuote, null, modifier = Modifier.size(18.dp)) },
+              onClick = { overflowOpen = false; onQuoteAsk(MailSafetyRules.stripMarkdownForPlainText(message.content).take(220)) },
+            )
             DropdownMenuItem(
               text = { Text("Chuyển thành bản nháp") },
               leadingIcon = { Icon(Icons.Outlined.Drafts, null, modifier = Modifier.size(18.dp)) },

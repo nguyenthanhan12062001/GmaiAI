@@ -204,6 +204,58 @@ data class AiArtifact(
 )
 
 @Serializable
+data class ChatMessageVariant(
+  val content: String,
+  val reasoningContent: String? = null,
+  val modelId: String? = null,
+  val createdAtMs: Long = 0L,
+)
+
+@Serializable
+data class PromptTemplate(
+  val id: String,
+  val accountId: String,
+  val title: String,
+  val content: String,
+  val category: String = "general",
+  val updatedAtMs: Long = 0L,
+)
+
+@Serializable
+data class PhishingAssessment(
+  val riskLevel: String = "safe", // "safe" | "suspicious" | "high"
+  val reasons: List<String> = emptyList(),
+  val recommendedAction: String = "",
+  val source: String = "heuristic", // "heuristic" | "ai"
+)
+
+@Serializable
+data class SmartCardData(
+  val type: String = "none", // "invoice" | "flight" | "order" | "otp" | "meeting" | "none"
+  val title: String = "",
+  val amount: String = "",
+  val currency: String = "",
+  val dueDateIso: String = "",
+  val referenceCode: String = "",
+  val otpCode: String = "",
+  val eventStartIso: String = "",
+  val eventLocation: String = "",
+)
+
+@Serializable
+data class PreSendCheckResult(
+  val ok: Boolean = true,
+  val warnings: List<String> = emptyList(),
+  val suggestion: String = "",
+)
+
+@Serializable
+data class SmartReplySuggestion(
+  val label: String,
+  val body: String,
+)
+
+@Serializable
 data class ChatMessage(
   val id: String,
   val conversationId: String,
@@ -236,6 +288,8 @@ data class ChatMessage(
   val cacheReported: Boolean = false,
   val reasoningContent: String? = null,
   val contextSummary: String? = null,
+  val variants: List<ChatMessageVariant> = emptyList(),
+  val activeVariantIndex: Int = 0,
 )
 
 @Serializable
@@ -410,4 +464,8 @@ data class AppPreferences(
   // Token optimization settings
   val deferTools: Boolean = true,
   val autoCompactTokens: Int = 0,
+  // Daily Briefing settings (off by default)
+  val dailyBriefingEnabled: Boolean = false,
+  val dailyBriefingMorningHour: Int = 8,
+  val dailyBriefingEveningHour: Int = 20,
 )

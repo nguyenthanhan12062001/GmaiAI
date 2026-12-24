@@ -23,6 +23,13 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.ManageAccounts
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -263,6 +270,13 @@ class SettingsViewModel @Inject constructor(
   fun saveVipSenders(senders: Set<String>) = viewModelScope.launch {
     prefsSource.setVipSenders(senders)
     _uiState.update { it.copy(notice = "Đã lưu danh sách người gửi VIP.") }
+  }
+
+  fun saveDailyBriefing(enabled: Boolean, morningHour: Int, eveningHour: Int) = viewModelScope.launch {
+    prefsSource.setDailyBriefingSettings(enabled, morningHour, eveningHour)
+    _uiState.update {
+      it.copy(notice = if (enabled) "Đã bật bản tin tóm tắt sáng/tối." else "Đã tắt bản tin tóm tắt sáng/tối.")
+    }
   }
 
   fun saveAutoFallback(enabled: Boolean) = viewModelScope.launch {
@@ -536,10 +550,24 @@ fun SettingsScreen(
   onBack: () -> Unit,
   onAddAccount: () -> Unit,
   onOpenAbout: () -> Unit,
+  versionName: String = "",
   viewModel: SettingsViewModel = hiltViewModel(),
 ) {
   val state by viewModel.uiState.collectAsStateWithLifecycle()
   var showKiloPrivacyDialog by remember { mutableStateOf(false) }
+  var searchQuery by remember { mutableStateOf("") }
+  var manuallyExpanded by remember { mutableStateOf<Set<SettingsGroupId>>(emptySet()) }
+
+  val searchResult = remember(searchQuery) { SettingsSearchCatalog.filter(searchQuery) }
+  val isGroupExpanded: (SettingsGroupId) -> Boolean = { groupId ->
+    if (searchResult.isSearching) groupId in searchResult.visibleGroups else groupId in manuallyExpanded
+  }
+  val toggleGroup: (SettingsGroupId) -> Unit = { groupId ->
+    if (!searchResult.isSearching) {
+      manuallyExpanded = if (groupId in manuallyExpanded) manuallyExpanded - groupId else manuallyExpanded + groupId
+    }
+  }
+
   LaunchedEffect(state.prefs.aiProvider) {
     if (state.prefs.aiProvider == AiProviderId.KILO_FREE) viewModel.loadKiloModels()
   }
@@ -554,229 +582,486 @@ fun SettingsScreen(
             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Quay lại")
           }
         },
-        title = { Text("Cài đặt") },
+        title = {
+          Text(
+            text = "Cài đặt",
+            style = MaterialTheme.typography.titleLarge,
+          )
+        },
+        actions = {
+          if (!searchResult.isSearching) {
+            val allExpanded = manuallyExpanded.size == SettingsGroupId.entries.size
+            TextButton(
+              onClick = {
+                manuallyExpanded = if (allExpanded) emptySet() else SettingsGroupId.entries.toSet()
+              },
+              modifier = Modifier.testTag("settings_toggle_all_groups"),
+            ) {
+              Text(if (allExpanded) "Thu gọn" else "Mở hết")
+            }
+          }
+        },
       )
     },
   ) { innerPadding ->
     Column(
       modifier = Modifier
         .fillMaxSize()
-        .padding(innerPadding)
-        .verticalScroll(rememberScrollState())
-        .padding(16.dp),
-      verticalArrangement = Arrangement.spacedBy(16.dp),
+        .padding(innerPadding),
     ) {
-      // Accounts section
-      SettingsSectionCard("Tài khoản Gmail (${state.accounts.size})") {
-        if (state.accounts.isEmpty()) {
+      // Sticky Quick Search Bar directly under TopAppBar
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 16.dp)
+          .padding(top = 4.dp, bottom = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        SettingsSearchBar(
+          query = searchQuery,
+          onQueryChange = { searchQuery = it },
+        )
+        if (searchResult.isSearching && searchResult.visibleGroups.isNotEmpty()) {
           Text(
-            text = "Chưa đăng nhập Gmail. Trợ lý AI và Tìm kiếm Web đang chạy cục bộ và sẽ tự chuyển sang tài khoản Google khi bạn đăng nhập.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            text = "Tìm thấy ${searchResult.visibleGroups.size} nhóm phù hợp (đã tự mở rộng)",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.padding(horizontal = 4.dp),
           )
-        } else {
-          state.accounts.forEach { acc ->
-            Row(
-              verticalAlignment = Alignment.CenterVertically,
-              modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
-            ) {
-              AccountAvatar(account = acc, size = 36.dp)
-              Spacer(Modifier.width(12.dp))
-              Column(modifier = Modifier.weight(1f)) {
-                Text(acc.displayName, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold))
-                Text(acc.email, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-              }
-              TextButton(onClick = { viewModel.clearCache(acc.accountId) }) { Text("Xóa cache") }
-              IconButton(onClick = { viewModel.removeAccount(acc.accountId) }) {
-                Icon(Icons.Filled.DeleteOutline, contentDescription = "Đăng xuất", tint = MaterialTheme.colorScheme.error)
-              }
-            }
-          }
-        }
-        TextButton(onClick = onAddAccount, modifier = Modifier.testTag("settings_add_account")) {
-          Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-          Spacer(Modifier.width(6.dp))
-          Text(if (state.accounts.isEmpty()) "Đăng nhập tài khoản Google" else "Thêm tài khoản Google")
         }
       }
 
-      // Theme section
-      SettingsSectionCard("Giao diện") {
-        ThemeMode.entries.forEach { mode ->
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth().clickable { viewModel.setTheme(mode) }.padding(vertical = 4.dp),
-          ) {
-            RadioButton(selected = state.prefs.themeMode == mode, onClick = { viewModel.setTheme(mode) })
-            Text(mode.labelVi, style = MaterialTheme.typography.bodyMedium)
-          }
-        }
-      }
-
-      // AI Provider section (synced with Chat)
-      SettingsSectionCard("Trợ lý AI") {
-        AiProviderSelectorRow(
-          activeProvider = state.prefs.aiProvider,
-          onSelectProvider = { provider ->
-            if (provider == AiProviderId.KILO_FREE && !state.prefs.kiloEnabledWithConsent) {
-              showKiloPrivacyDialog = true
-            } else {
-              viewModel.setProvider(provider)
-            }
-          },
-        )
-        Spacer(Modifier.height(6.dp))
-        Text(
-          text = if (state.prefs.aiProvider == AiProviderId.GEMINI) {
-            "Mặc định · Bảo mật qua App Check · Không cần API key"
-          } else {
-            "Dự phòng miễn phí · Đồng bộ trực tiếp với màn hình Chat"
-          },
-          style = MaterialTheme.typography.bodySmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        if (state.prefs.aiProvider == AiProviderId.KILO_FREE) {
-          var showKiloSheet by remember { mutableStateOf(false) }
-          val activeModelInfo = state.kiloModels.firstOrNull { it.id == state.prefs.kiloModelId }
-          val activeKiloLabel = formatAiModelLabel(
-            provider = AiProviderId.KILO_FREE,
-            kiloModelId = state.prefs.kiloModelId,
-            kiloModels = state.kiloModels,
-            maxLength = 40,
-          )
-          HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
-          Text(
-            text = if (state.kiloModels.isNotEmpty()) "Model Kilo Free (${state.kiloModels.size} model)" else "Model Kilo Free",
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
-          Spacer(Modifier.height(6.dp))
-          OutlinedButton(
-            onClick = {
-              showKiloSheet = true
-              if (state.kiloModels.isEmpty() && !state.isLoadingKiloModels) viewModel.loadKiloModels()
-            },
+      Column(
+        modifier = Modifier
+          .weight(1f)
+          .fillMaxWidth()
+          .verticalScroll(rememberScrollState())
+          .padding(horizontal = 16.dp)
+          .padding(bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+      ) {
+        state.notice?.let { noticeText ->
+          Surface(
+            color = MailAiPalette.MintBadge.copy(alpha = 0.14f),
             shape = RoundedCornerShape(14.dp),
             modifier = Modifier.fillMaxWidth(),
           ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-              Text(activeKiloLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
-              if (activeModelInfo != null) {
-                KiloModelBadgesRow(activeModelInfo)
-              } else if (state.isLoadingKiloModels) {
-                Text("Đang tải danh sách model…", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-              }
-            }
-          }
-          if (showKiloSheet) {
-            KiloModelPickerBottomSheet(
-              kiloModels = state.kiloModels,
-              selectedModelId = state.prefs.kiloModelId,
-              isLoading = state.isLoadingKiloModels,
-              errorMessage = state.kiloModelsError,
-              onRefresh = { viewModel.loadKiloModels() },
-              onSelectModel = { viewModel.setKiloModel(it) },
-              onDismiss = { showKiloSheet = false },
+            Text(
+              text = noticeText,
+              style = MaterialTheme.typography.bodySmall,
+              color = MailAiPalette.MintBadge,
+              modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
             )
           }
         }
-      }
 
-      // Web Search section
-      WebSearchSettingsCard(
-        searchDepth = state.prefs.searchDepth,
-        disabledProviders = state.prefs.disabledSearchProviders,
-        providers = state.searchProviders,
-        keyPools = state.searchKeyPools,
-        keyCheck = state.searchKeyCheck,
-        isTestingKey = state.isTestingSearchKey,
-        onSelectDepth = viewModel::setSearchDepth,
-        onToggleProvider = viewModel::setSearchProviderEnabled,
-        onSaveKey = viewModel::addOrUpdateSearchKey,
-        onTestKey = viewModel::testSearchKey,
-        onClearCheck = viewModel::clearSearchKeyCheck,
-        onToggleKeyEntry = viewModel::toggleSearchKeyEntry,
-        onDeleteKeyEntry = viewModel::deleteSearchKeyEntry,
-        onNotify = { msg -> /* Inline feedback handled inside card or notice */ },
-      )
-
-      // Personal Memory & Todo Pill section
-      MemorySettingsCard(
-        memories = state.memories,
-        memoryEnabled = state.prefs.memoryEnabled,
-        showTodoPill = state.prefs.showTodoPill,
-        activeAccountEmail = state.activeAccount?.email ?: "guest",
-        hasActiveAccount = true,
-        onToggleMemoryEnabled = viewModel::setMemoryEnabled,
-        onToggleShowTodoPill = viewModel::setShowTodoPill,
-        onUpsertMemory = viewModel::upsertMemory,
-        onToggleItemEnabled = viewModel::setMemoryItemEnabled,
-        onToggleItemPinned = viewModel::setMemoryItemPinned,
-        onDeleteMemory = viewModel::deleteMemory,
-        onConsolidate = viewModel::consolidateMemories,
-        onClearAll = viewModel::clearMemories,
-        onExportToUri = viewModel::exportMemoriesToUri,
-        onImportFromUri = viewModel::importMemoriesFromUri,
-      )
-
-      // Swipe actions section
-      SettingsSectionCard("Thao tác vuốt thư") {
-        Text("Vuốt trái: ${state.prefs.swipeLeftAction.labelVi}", style = MaterialTheme.typography.labelMedium)
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-          listOf(SwipeAction.ARCHIVE, SwipeAction.TRASH, SwipeAction.TOGGLE_READ).forEach { act ->
-            TextButton(onClick = { viewModel.setSwipeActions(act, state.prefs.swipeRightAction) }) {
-              Text(act.labelVi, color = if (state.prefs.swipeLeftAction == act) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+        if (searchResult.isSearching && searchResult.visibleGroups.isEmpty()) {
+          Surface(
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            shape = RoundedCornerShape(20.dp),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Column(
+              horizontalAlignment = Alignment.CenterHorizontally,
+              verticalArrangement = Arrangement.spacedBy(8.dp),
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp, vertical = 32.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.SearchOff,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(36.dp),
+              )
+              Text(
+                text = "Không tìm thấy mục cài đặt phù hợp với \"$searchQuery\"",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+              TextButton(onClick = { searchQuery = "" }) {
+                Text("Xóa tìm kiếm")
+              }
             }
           }
         }
-        Text("Vuốt phải: ${state.prefs.swipeRightAction.labelVi}", style = MaterialTheme.typography.labelMedium)
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-          listOf(SwipeAction.TOGGLE_READ, SwipeAction.STAR, SwipeAction.ARCHIVE).forEach { act ->
-            TextButton(onClick = { viewModel.setSwipeActions(state.prefs.swipeLeftAction, act) }) {
-              Text(act.labelVi, color = if (state.prefs.swipeRightAction == act) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+
+        // Nhóm 1: Tài khoản & Kết nối
+        if (SettingsGroupId.ACCOUNTS in searchResult.visibleGroups) {
+          SettingsAccordionGroup(
+            title = SettingsGroupId.ACCOUNTS.title,
+            summary = SettingsSearchCatalog.formatAccountsSummary(state.accounts),
+            icon = Icons.Rounded.ManageAccounts,
+            expanded = isGroupExpanded(SettingsGroupId.ACCOUNTS),
+            onToggle = { toggleGroup(SettingsGroupId.ACCOUNTS) },
+            matchCount = searchResult.matchCountByGroup[SettingsGroupId.ACCOUNTS] ?: 0,
+            testTag = "settings_group_accounts",
+          ) {
+            SettingsItemBlock(
+              highlighted = SettingsItemId.GMAIL_ACCOUNTS in searchResult.matchedItems,
+            ) {
+              if (state.accounts.isEmpty()) {
+                Text(
+                  text = "Chưa đăng nhập Gmail. Trợ lý AI và Tìm kiếm Web đang chạy cục bộ và sẽ tự chuyển sang tài khoản Google khi bạn đăng nhập.",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              } else {
+                state.accounts.forEachIndexed { idx, acc ->
+                  if (idx > 0) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                  }
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .padding(vertical = 4.dp),
+                  ) {
+                    AccountAvatar(account = acc, size = 38.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                      Text(
+                        text = acc.displayName,
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                      )
+                      Text(
+                        text = acc.email,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                      )
+                    }
+                    TextButton(onClick = { viewModel.clearCache(acc.accountId) }) {
+                      Text("Xóa cache")
+                    }
+                    IconButton(onClick = { viewModel.removeAccount(acc.accountId) }) {
+                      Icon(
+                        Icons.Filled.DeleteOutline,
+                        contentDescription = "Đăng xuất",
+                        tint = MaterialTheme.colorScheme.error,
+                      )
+                    }
+                  }
+                }
+              }
+              OutlinedButton(
+                onClick = onAddAccount,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .testTag("settings_add_account"),
+              ) {
+                Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(if (state.accounts.isEmpty()) "Đăng nhập tài khoản Google" else "Thêm tài khoản Google")
+              }
             }
           }
         }
-      }
 
-      MailAndRulesSettingsCards(
-        prefs = state.prefs,
-        activeAccountEmail = state.activeAccount?.email,
-        templates = state.templates,
-        rules = state.rules,
-        usageStats = state.usageStats,
-        usageEvents = state.usageEvents,
-        accountSignature = state.activeAccount?.accountId?.let { state.prefs.accountSignatures[it] }.orEmpty(),
-        onSaveSyncSettings = viewModel::saveSyncSettings,
-        onSaveVipSenders = viewModel::saveVipSenders,
-        onSaveAutoFallback = viewModel::saveAutoFallback,
-        onSaveShowCacheBadge = viewModel::setShowCacheBadge,
-        onSaveDeferTools = viewModel::setDeferTools,
-        onSaveAutoCompactTokens = viewModel::setAutoCompactTokens,
-        onClearUsageStats = viewModel::clearUsageStats,
-        onSaveSignature = viewModel::saveAccountSignature,
-        onSaveCustomInstructions = viewModel::saveCustomInstructions,
-        onUpsertTemplate = viewModel::upsertTemplate,
-        onDeleteTemplate = viewModel::deleteTemplate,
-        onUpsertRule = viewModel::upsertRule,
-        onToggleRule = viewModel::toggleRule,
-        onDeleteRule = viewModel::deleteRule,
-      )
+        // Nhóm 2: Trợ lý AI & Trí nhớ
+        if (SettingsGroupId.AI_MEMORY in searchResult.visibleGroups) {
+          SettingsAccordionGroup(
+            title = SettingsGroupId.AI_MEMORY.title,
+            summary = SettingsSearchCatalog.formatAiMemorySummary(state.prefs, state.memories),
+            icon = Icons.Rounded.AutoAwesome,
+            expanded = isGroupExpanded(SettingsGroupId.AI_MEMORY),
+            onToggle = { toggleGroup(SettingsGroupId.AI_MEMORY) },
+            matchCount = searchResult.matchCountByGroup[SettingsGroupId.AI_MEMORY] ?: 0,
+            testTag = "settings_group_ai_memory",
+          ) {
+            SettingsItemBlock(
+              highlighted = SettingsItemId.AI_PROVIDER in searchResult.matchedItems,
+              title = "Nhà cung cấp AI",
+              subtitle = if (state.prefs.aiProvider == AiProviderId.GEMINI) {
+                "Mặc định · Bảo mật qua App Check · Không cần API key"
+              } else {
+                "Dự phòng miễn phí · Đồng bộ trực tiếp với màn hình Chat"
+              },
+            ) {
+              AiProviderSelectorRow(
+                activeProvider = state.prefs.aiProvider,
+                onSelectProvider = { provider ->
+                  if (provider == AiProviderId.KILO_FREE && !state.prefs.kiloEnabledWithConsent) {
+                    showKiloPrivacyDialog = true
+                  } else {
+                    viewModel.setProvider(provider)
+                  }
+                },
+              )
+              if (state.prefs.aiProvider == AiProviderId.KILO_FREE) {
+                var showKiloSheet by remember { mutableStateOf(false) }
+                val activeModelInfo = state.kiloModels.firstOrNull { it.id == state.prefs.kiloModelId }
+                val activeKiloLabel = formatAiModelLabel(
+                  provider = AiProviderId.KILO_FREE,
+                  kiloModelId = state.prefs.kiloModelId,
+                  kiloModels = state.kiloModels,
+                  maxLength = 40,
+                )
+                HorizontalDivider(
+                  modifier = Modifier.padding(vertical = 4.dp),
+                  color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                )
+                Text(
+                  text = if (state.kiloModels.isNotEmpty()) "Model Kilo Free (${state.kiloModels.size} model)" else "Model Kilo Free",
+                  style = MaterialTheme.typography.labelMedium,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(
+                  onClick = {
+                    showKiloSheet = true
+                    if (state.kiloModels.isEmpty() && !state.isLoadingKiloModels) viewModel.loadKiloModels()
+                  },
+                  shape = RoundedCornerShape(14.dp),
+                  modifier = Modifier.fillMaxWidth(),
+                ) {
+                  Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(activeKiloLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (activeModelInfo != null) {
+                      KiloModelBadgesRow(activeModelInfo)
+                    } else if (state.isLoadingKiloModels) {
+                      Text(
+                        "Đang tải danh sách model…",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      )
+                    }
+                  }
+                }
+                if (showKiloSheet) {
+                  KiloModelPickerBottomSheet(
+                    kiloModels = state.kiloModels,
+                    selectedModelId = state.prefs.kiloModelId,
+                    isLoading = state.isLoadingKiloModels,
+                    errorMessage = state.kiloModelsError,
+                    onRefresh = { viewModel.loadKiloModels() },
+                    onSelectModel = { viewModel.setKiloModel(it) },
+                    onDismiss = { showKiloSheet = false },
+                  )
+                }
+              }
+            }
 
-      // About shortcut
-      Surface(
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        shape = RoundedCornerShape(18.dp),
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenAbout),
-      ) {
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(16.dp)) {
-          Icon(Icons.Filled.Info, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-          Spacer(Modifier.width(12.dp))
-          Text("About — Nguyen Thanh An & MailAI", style = MaterialTheme.typography.titleSmall)
+            MemorySummaryBlock(
+              memories = state.memories,
+              memoryEnabled = state.prefs.memoryEnabled,
+              showTodoPill = state.prefs.showTodoPill,
+              activeAccountEmail = state.activeAccount?.email ?: "guest",
+              hasActiveAccount = true,
+              highlighted = SettingsItemId.MEMORY_AND_TODO in searchResult.matchedItems,
+              onToggleMemoryEnabled = viewModel::setMemoryEnabled,
+              onToggleShowTodoPill = viewModel::setShowTodoPill,
+              onUpsertMemory = viewModel::upsertMemory,
+              onToggleItemEnabled = viewModel::setMemoryItemEnabled,
+              onToggleItemPinned = viewModel::setMemoryItemPinned,
+              onDeleteMemory = viewModel::deleteMemory,
+              onConsolidate = viewModel::consolidateMemories,
+              onClearAll = viewModel::clearMemories,
+              onExportToUri = viewModel::exportMemoriesToUri,
+              onImportFromUri = viewModel::importMemoriesFromUri,
+            )
+
+            CustomInstructionsBlock(
+              aboutMe = state.prefs.customAboutMe,
+              responseStyle = state.prefs.customResponseStyle,
+              highlighted = SettingsItemId.CUSTOM_INSTRUCTIONS in searchResult.matchedItems,
+              onSaveCustomInstructions = viewModel::saveCustomInstructions,
+            )
+
+            AiOptimizationBlock(
+              prefs = state.prefs,
+              highlighted = SettingsItemId.AI_OPTIMIZATION in searchResult.matchedItems,
+              onSaveAutoFallback = viewModel::saveAutoFallback,
+              onSaveDeferTools = viewModel::setDeferTools,
+              onSaveShowCacheBadge = viewModel::setShowCacheBadge,
+              onSaveAutoCompactTokens = viewModel::setAutoCompactTokens,
+            )
+          }
         }
-      }
-      state.notice?.let {
-        Text(it, style = MaterialTheme.typography.bodySmall, color = MailAiPalette.MintBadge)
+
+        // Nhóm 3: Tìm kiếm Internet & Web
+        if (SettingsGroupId.WEB_SEARCH in searchResult.visibleGroups) {
+          SettingsAccordionGroup(
+            title = SettingsGroupId.WEB_SEARCH.title,
+            summary = SettingsSearchCatalog.formatWebSearchSummary(
+              searchDepth = state.prefs.searchDepth,
+              providers = state.searchProviders,
+              disabledProviders = state.prefs.disabledSearchProviders,
+            ),
+            icon = Icons.Rounded.Language,
+            expanded = isGroupExpanded(SettingsGroupId.WEB_SEARCH),
+            onToggle = { toggleGroup(SettingsGroupId.WEB_SEARCH) },
+            matchCount = searchResult.matchCountByGroup[SettingsGroupId.WEB_SEARCH] ?: 0,
+            testTag = "settings_group_web_search",
+          ) {
+            WebSearchAccordionContent(
+              searchDepth = state.prefs.searchDepth,
+              disabledProviders = state.prefs.disabledSearchProviders,
+              providers = state.searchProviders,
+              keyPools = state.searchKeyPools,
+              keyCheck = state.searchKeyCheck,
+              isTestingKey = state.isTestingSearchKey,
+              matchedItems = searchResult.matchedItems,
+              onSelectDepth = viewModel::setSearchDepth,
+              onToggleProvider = viewModel::setSearchProviderEnabled,
+              onSaveKey = viewModel::addOrUpdateSearchKey,
+              onTestKey = viewModel::testSearchKey,
+              onClearCheck = viewModel::clearSearchKeyCheck,
+              onToggleKeyEntry = viewModel::toggleSearchKeyEntry,
+              onDeleteKeyEntry = viewModel::deleteSearchKeyEntry,
+              onNotify = viewModel::showNotice,
+            )
+          }
+        }
+
+        // Nhóm 4: Đồng bộ, Thông báo & Thư
+        if (SettingsGroupId.SYNC_MAIL in searchResult.visibleGroups) {
+          SettingsAccordionGroup(
+            title = SettingsGroupId.SYNC_MAIL.title,
+            summary = SettingsSearchCatalog.formatSyncMailSummary(
+              prefs = state.prefs,
+              templateCount = state.templates.size,
+              ruleCount = state.rules.size,
+            ),
+            icon = Icons.Rounded.NotificationsActive,
+            expanded = isGroupExpanded(SettingsGroupId.SYNC_MAIL),
+            onToggle = { toggleGroup(SettingsGroupId.SYNC_MAIL) },
+            matchCount = searchResult.matchCountByGroup[SettingsGroupId.SYNC_MAIL] ?: 0,
+            testTag = "settings_group_sync_mail",
+          ) {
+            SyncAndNotificationsBlock(
+              prefs = state.prefs,
+              highlighted = SettingsItemId.SYNC_NOTIFICATIONS in searchResult.matchedItems,
+              onSaveSyncSettings = viewModel::saveSyncSettings,
+              onSaveVipSenders = viewModel::saveVipSenders,
+              onSaveDailyBriefing = viewModel::saveDailyBriefing,
+            )
+
+            SettingsItemBlock(
+              highlighted = SettingsItemId.SWIPE_ACTIONS in searchResult.matchedItems,
+              title = "Thao tác vuốt thư",
+            ) {
+              Text("Vuốt trái: ${state.prefs.swipeLeftAction.labelVi}", style = MaterialTheme.typography.labelMedium)
+              Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                listOf(SwipeAction.ARCHIVE, SwipeAction.TRASH, SwipeAction.TOGGLE_READ).forEach { act ->
+                  TextButton(onClick = { viewModel.setSwipeActions(act, state.prefs.swipeRightAction) }) {
+                    Text(
+                      text = act.labelVi,
+                      color = if (state.prefs.swipeLeftAction == act) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                  }
+                }
+              }
+              Text("Vuốt phải: ${state.prefs.swipeRightAction.labelVi}", style = MaterialTheme.typography.labelMedium)
+              Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                listOf(SwipeAction.TOGGLE_READ, SwipeAction.STAR, SwipeAction.ARCHIVE).forEach { act ->
+                  TextButton(onClick = { viewModel.setSwipeActions(state.prefs.swipeLeftAction, act) }) {
+                    Text(
+                      text = act.labelVi,
+                      color = if (state.prefs.swipeRightAction == act) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                  }
+                }
+              }
+            }
+
+            TemplatesSummaryBlock(
+              templates = state.templates,
+              highlighted = SettingsItemId.EMAIL_TEMPLATES in searchResult.matchedItems,
+              onUpsertTemplate = viewModel::upsertTemplate,
+              onDeleteTemplate = viewModel::deleteTemplate,
+            )
+
+            RulesSummaryBlock(
+              rules = state.rules,
+              highlighted = SettingsItemId.LOCAL_RULES in searchResult.matchedItems,
+              onUpsertRule = viewModel::upsertRule,
+              onToggleRule = viewModel::toggleRule,
+              onDeleteRule = viewModel::deleteRule,
+            )
+
+            state.activeAccount?.email?.let { activeEmail ->
+              AccountSignatureBlock(
+                activeAccountEmail = activeEmail,
+                accountSignature = state.activeAccount?.accountId?.let { state.prefs.accountSignatures[it] }.orEmpty(),
+                highlighted = SettingsItemId.ACCOUNT_SIGNATURE in searchResult.matchedItems,
+                onSaveSignature = viewModel::saveAccountSignature,
+              )
+            }
+          }
+        }
+
+        // Nhóm 5: Giao diện & Hệ thống
+        if (SettingsGroupId.APPEARANCE_SYSTEM in searchResult.visibleGroups) {
+          SettingsAccordionGroup(
+            title = SettingsGroupId.APPEARANCE_SYSTEM.title,
+            summary = SettingsSearchCatalog.formatAppearanceSummary(state.prefs.themeMode, versionName),
+            icon = Icons.Rounded.Palette,
+            expanded = isGroupExpanded(SettingsGroupId.APPEARANCE_SYSTEM),
+            onToggle = { toggleGroup(SettingsGroupId.APPEARANCE_SYSTEM) },
+            matchCount = searchResult.matchCountByGroup[SettingsGroupId.APPEARANCE_SYSTEM] ?: 0,
+            testTag = "settings_group_appearance_system",
+          ) {
+            SettingsItemBlock(
+              highlighted = SettingsItemId.THEME_MODE in searchResult.matchedItems,
+              title = "Chế độ giao diện",
+            ) {
+              ThemeMode.entries.forEach { mode ->
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { viewModel.setTheme(mode) }
+                    .padding(vertical = 2.dp),
+                ) {
+                  RadioButton(selected = state.prefs.themeMode == mode, onClick = { viewModel.setTheme(mode) })
+                  Text(mode.labelVi, style = MaterialTheme.typography.bodyMedium)
+                }
+              }
+            }
+
+            UsageStatsSummaryBlock(
+              usageStats = state.usageStats,
+              usageEvents = state.usageEvents,
+              highlighted = SettingsItemId.USAGE_STATS in searchResult.matchedItems,
+              onClearUsageStats = viewModel::clearUsageStats,
+            )
+
+            SettingsItemBlock(
+              highlighted = SettingsItemId.ABOUT_APP in searchResult.matchedItems,
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .clickable(onClick = onOpenAbout)
+                  .padding(vertical = 6.dp)
+                  .testTag("settings_about_row"),
+              ) {
+                Icon(Icons.Filled.Info, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                  Text("About — Nguyen Thanh An & MailAI", style = MaterialTheme.typography.titleSmall)
+                  if (versionName.isNotBlank()) {
+                    Text(
+                      text = "Phiên bản v$versionName",
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                  }
+                }
+                Icon(
+                  imageVector = Icons.Rounded.ChevronRight,
+                  contentDescription = null,
+                  tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+            }
+          }
+        }
       }
     }
   }
@@ -799,21 +1084,6 @@ fun SettingsScreen(
         TextButton(onClick = { showKiloPrivacyDialog = false }) { Text("Giữ Gemini") }
       },
     )
-  }
-}
-
-@Composable
-private fun SettingsSectionCard(title: String, content: @Composable () -> Unit) {
-  Surface(
-    color = MaterialTheme.colorScheme.surfaceContainer,
-    shape = RoundedCornerShape(18.dp),
-    modifier = Modifier.fillMaxWidth(),
-  ) {
-    Column(modifier = Modifier.padding(16.dp)) {
-      Text(title, style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold), color = MaterialTheme.colorScheme.primary)
-      Spacer(Modifier.height(8.dp))
-      content()
-    }
   }
 }
 

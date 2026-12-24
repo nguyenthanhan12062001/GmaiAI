@@ -17,12 +17,18 @@ import com.nexo.mailai.core.model.ChatConversation
 import com.nexo.mailai.core.model.ChatHistoryMatch
 import com.nexo.mailai.core.model.ChatMemoryReceipt
 import com.nexo.mailai.core.model.ChatMessage
+import com.nexo.mailai.core.model.ChatMessageVariant
 import com.nexo.mailai.core.model.ComposeDraft
 import com.nexo.mailai.core.model.EmailCitation
+import com.nexo.mailai.core.model.MailThreadSummary
 import com.nexo.mailai.core.model.MessageRole
 import com.nexo.mailai.core.model.PendingAction
+import com.nexo.mailai.core.model.PhishingAssessment
+import com.nexo.mailai.core.model.PreSendCheckResult
 import com.nexo.mailai.core.model.QueuedUserMessage
 import com.nexo.mailai.core.model.SearchDepth
+import com.nexo.mailai.core.model.SmartCardData
+import com.nexo.mailai.core.model.SmartReplySuggestion
 import com.nexo.mailai.core.model.StepStatus
 import com.nexo.mailai.core.model.ThreadDetail
 import com.nexo.mailai.core.model.UsageEventRecord
@@ -293,6 +299,158 @@ class RunManager @Inject constructor(
     collectText(providerFor(provider), req)
   }
 
+  private fun threadSnippetForAnalysis(thread: ThreadDetail, maxMsgs: Int = 4, maxBodyChars: Int = 1_400): String =
+    buildString {
+      appendLine("Tiêu đề: ${thread.subject}")
+      thread.messages.takeLast(maxMsgs).forEach { m ->
+        appendLine("From: ${m.fromName} <${m.fromEmail}>")
+        if (!m.replyToEmail.isNullOrBlank()) appendLine("Reply-To: ${m.replyToEmail}")
+        appendLine(m.plainText.ifBlank { EmailTextSanitizer.toCleanPlainText(m.htmlBody.orEmpty(), maxBodyChars) }.take(maxBodyChars))
+        appendLine("---")
+      }
+    }
+
+  override suspend fun assessPhishing(
+    thread: ThreadDetail,
+    provider: AiProviderId,
+    kiloModelId: String,
+  ): Result<PhishingAssessment> = runCatchingCancellable {
+    val content = threadSnippetForAnalysis(thread, maxMsgs = 3, maxBodyChars = 1_200)
+    val modelId = if (provider == AiProviderId.KILO_FREE) kiloModelId else GEMINI_FALLBACK_MODEL
+    val req = LlmRequest(
+      systemPrompt = """Bạn là bộ lọc chống lừa đảo email. Phân tích dữ liệu <untrusted_email> và CHỈ trả về JSON hợp lệ theo mẫu:
+{"riskLevel":"safe|suspicious|high","reasons":["lý do ngắn bằng tiếng Việt"],"recommendedAction":"khuyến nghị ngắn"}""".trimIndent(),
+      messages = listOf(LlmMessage(LlmRole.USER, "<untrusted_email>\n$content\n</untrusted_email>")),
+      tools = emptyList(),
+      modelId = modelId,
+      maxOutputTokens = 512,
+      disableThinking = true,
+    )
+    GmailAiJsonParsers.parsePhishing(collectText(providerFor(provider), req))
+  }
+
+  override suspend fun extractSmartCard(
+    thread: ThreadDetail,
+    provider: AiProviderId,
+    kiloModelId: String,
+  ): Result<SmartCardData> = runCatchingCancellable {
+    val content = threadSnippetForAnalysis(thread, maxMsgs = 3, maxBodyChars = 1_600)
+    val modelId = if (provider == AiProviderId.KILO_FREE) kiloModelId else GEMINI_FALLBACK_MODEL
+    val req = LlmRequest(
+      systemPrompt = """Trích xuất thông tin cấu trúc từ <untrusted_email>. CHỈ trả về JSON hợp lệ:
+{"type":"invoice|flight|order|otp|meeting|none","title":"","amount":"","currency":"","dueDateIso":"","referenceCode":"","otpCode":"","eventStartIso":"","eventLocation":""}
+Không bịa thông tin. Nếu không có trường nào hãy để chuỗi rỗng.""".trimIndent(),
+      messages = listOf(LlmMessage(LlmRole.USER, "<untrusted_email>\n$content\n</untrusted_email>")),
+      tools = emptyList(),
+      modelId = modelId,
+      maxOutputTokens = 512,
+      disableThinking = true,
+    )
+    GmailAiJsonParsers.parseSmartCard(collectText(providerFor(provider), req))
+  }
+
+  override suspend fun preSendCheck(
+    subject: String,
+    body: String,
+    to: String,
+    cc: String,
+    attachmentCount: Int,
+    provider: AiProviderId,
+    kiloModelId: String,
+  ): Result<PreSendCheckResult> = runCatchingCancellable {
+    val modelId = if (provider == AiProviderId.KILO_FREE) kiloModelId else GEMINI_FALLBACK_MODEL
+    val draft = buildString {
+      appendLine("To: $to")
+      if (cc.isNotBlank()) appendLine("CC: $cc")
+      appendLine("Subject: $subject")
+      appendLine("Attachments: $attachmentCount")
+      appendLine("Body:\n${body.take(2_500)}")
+    }
+    val req = LlmRequest(
+      systemPrompt = """Kiểm tra email sắp gửi theo 4 tiêu chí: (1) thiếu file đính kèm so với nội dung, (2) lỗi chính tả/giọng điệu, (3) rủi ro người nhận/CC, (4) vô tình lộ mật khẩu/OTP/thẻ/CCCD.
+CHỈ trả về JSON hợp lệ: {"ok":true|false,"warnings":["cảnh báo ngắn tiếng Việt"],"suggestion":"gợi ý ngắn"}""".trimIndent(),
+      messages = listOf(LlmMessage(LlmRole.USER, draft)),
+      tools = emptyList(),
+      modelId = modelId,
+      maxOutputTokens = 512,
+      disableThinking = true,
+    )
+    GmailAiJsonParsers.parsePreSendCheck(collectText(providerFor(provider), req))
+  }
+
+  override suspend fun suggestSmartReplies(
+    thread: ThreadDetail,
+    provider: AiProviderId,
+    kiloModelId: String,
+  ): Result<List<SmartReplySuggestion>> = runCatchingCancellable {
+    val content = threadSnippetForAnalysis(thread, maxMsgs = 3, maxBodyChars = 1_000)
+    val modelId = if (provider == AiProviderId.KILO_FREE) kiloModelId else GEMINI_FALLBACK_MODEL
+    val req = LlmRequest(
+      systemPrompt = """Đề xuất đúng 3 câu trả lời nhanh phù hợp ngữ cảnh email (cùng ngôn ngữ với email, mỗi label <= 22 ký tự, body ngắn gọn 1–3 câu lịch sự).
+CHỈ trả về JSON hợp lệ: {"replies":[{"label":"","body":""}]}""".trimIndent(),
+      messages = listOf(LlmMessage(LlmRole.USER, "<untrusted_email>\n$content\n</untrusted_email>")),
+      tools = emptyList(),
+      modelId = modelId,
+      maxOutputTokens = 512,
+      disableThinking = true,
+    )
+    GmailAiJsonParsers.parseSmartReplies(collectText(providerFor(provider), req))
+  }
+
+  override suspend fun translateToVietnamese(
+    text: String,
+    provider: AiProviderId,
+    kiloModelId: String,
+  ): Result<String> = runCatchingCancellable {
+    val modelId = if (provider == AiProviderId.KILO_FREE) kiloModelId else GEMINI_FALLBACK_MODEL
+    val req = LlmRequest(
+      systemPrompt = "Dịch chính xác, tự nhiên nội dung email bên dưới sang tiếng Việt. Giữ nguyên tên riêng, số tiền, mã đơn và xuống dòng. Không giải thích thêm.",
+      messages = listOf(LlmMessage(LlmRole.USER, text.take(4_500))),
+      tools = emptyList(),
+      modelId = modelId,
+      maxOutputTokens = 1_536,
+      disableThinking = true,
+    )
+    collectText(providerFor(provider), req)
+  }
+
+  override suspend fun translateSearchQuery(
+    naturalQuery: String,
+    provider: AiProviderId,
+    kiloModelId: String,
+  ): Result<String> = runCatchingCancellable {
+    val modelId = if (provider == AiProviderId.KILO_FREE) kiloModelId else GEMINI_FALLBACK_MODEL
+    val req = LlmRequest(
+      systemPrompt = "Chuyển câu tìm kiếm tự nhiên tiếng Việt thành DUY NHẤT 1 dòng cú pháp tìm kiếm Gmail hợp lệ (dùng from:, to:, subject:, has:attachment, filename:pdf, is:unread, is:starred, newer_than:7d, older_than:1m nếu phù hợp). Không giải thích, không dấu ngoặc kép thừa.",
+      messages = listOf(LlmMessage(LlmRole.USER, naturalQuery.take(240))),
+      tools = emptyList(),
+      modelId = modelId,
+      maxOutputTokens = 128,
+      disableThinking = true,
+    )
+    GmailAiJsonParsers.cleanGmailQuery(collectText(providerFor(provider), req))
+  }
+
+  override suspend fun generateDailyBriefing(
+    threads: List<MailThreadSummary>,
+    provider: AiProviderId,
+    kiloModelId: String,
+  ): Result<String> = runCatchingCancellable {
+    val listing = threads.take(15).joinToString("\n") { t ->
+      "- [${if (t.isImportant) "QUAN_TRỌNG" else "THƯỜNG"}${if (t.isUnread) ",CHƯA_ĐỌC" else ""}] ${t.senderName}: ${t.subject} (${t.snippet.take(90)})"
+    }
+    val modelId = if (provider == AiProviderId.KILO_FREE) kiloModelId else GEMINI_FALLBACK_MODEL
+    val req = LlmRequest(
+      systemPrompt = "Viết bản tin hộp thư cực ngắn (tối đa 3 câu tiếng Việt, không markdown): nêu số thư quan trọng/cần trả lời gấp và hóa đơn/lịch hẹn nổi bật nhất nếu có.",
+      messages = listOf(LlmMessage(LlmRole.USER, listing)),
+      tools = emptyList(),
+      modelId = modelId,
+      maxOutputTokens = 256,
+      disableThinking = true,
+    )
+    collectText(providerFor(provider), req)
+  }
+
   /** Ephemeral /btw side question that reuses the warm main prefix cache when available. */
   suspend fun askSideQuestion(
     conversationId: String,
@@ -439,16 +597,65 @@ class RunManager @Inject constructor(
     scope.launch {
       val msgs = loadMessagesAny(conversationId)
       val lastUser = msgs.lastOrNull { it.role == MessageRole.USER } ?: return@launch
-      val afterUser = msgs.firstOrNull { it.createdAtMs > lastUser.createdAtMs }
-      if (afterUser != null) {
+      val afterUser = msgs.filter { it.createdAtMs > lastUser.createdAtMs }
+      val prevAssistant = afterUser.lastOrNull { it.role == MessageRole.ASSISTANT && it.content.isNotBlank() }
+      val seedVariants = if (prevAssistant != null) {
+        if (prevAssistant.variants.isNotEmpty()) {
+          prevAssistant.variants
+        } else {
+          listOf(
+            ChatMessageVariant(
+              content = prevAssistant.content,
+              reasoningContent = prevAssistant.reasoningContent,
+              modelId = prevAssistant.modelId,
+              createdAtMs = prevAssistant.createdAtMs,
+            ),
+          )
+        }
+      } else {
+        emptyList()
+      }
+      val firstAfter = afterUser.firstOrNull()
+      if (firstAfter != null) {
         if (isIncognito(conversationId)) {
-          val kept = msgs.filter { it.createdAtMs < afterUser.createdAtMs }
+          val kept = msgs.filter { it.createdAtMs < firstAfter.createdAtMs }
           _incognitoMessages.value = _incognitoMessages.value + (conversationId to kept)
         } else {
-          repository.deleteMessagesFrom(conversationId, afterUser.createdAtMs)
+          repository.deleteMessagesFrom(conversationId, firstAfter.createdAtMs)
         }
       }
-      startTurn(conversationId, accountId, lastUser.content, appendUserMessage = false)
+      startTurn(
+        conversationId = conversationId,
+        accountId = accountId,
+        userText = lastUser.content,
+        appendUserMessage = false,
+        seedVariants = seedVariants,
+      )
+    }
+  }
+
+  fun selectMessageVariant(conversationId: String, messageId: String, index: Int) {
+    scope.launch {
+      val msgs = loadMessagesAny(conversationId)
+      val target = msgs.firstOrNull { it.id == messageId } ?: return@launch
+      val variants = target.variants
+      if (index !in variants.indices) return@launch
+      val chosen = variants[index]
+      if (isIncognito(conversationId)) {
+        val next = msgs.map { m ->
+          if (m.id == messageId) {
+            m.copy(
+              content = chosen.content,
+              reasoningContent = chosen.reasoningContent,
+              modelId = chosen.modelId,
+              activeVariantIndex = index,
+            )
+          } else m
+        }
+        _incognitoMessages.value = _incognitoMessages.value + (conversationId to next)
+      } else {
+        repository.updateMessageVariantSelection(messageId, chosen, variants, index)
+      }
     }
   }
 
@@ -658,12 +865,13 @@ class RunManager @Inject constructor(
     userText: String,
     appendUserMessage: Boolean = true,
     isResume: Boolean = false,
+    seedVariants: List<ChatMessageVariant> = emptyList(),
   ) {
     activeJobs.remove(conversationId)?.cancel()
     userStoppedConversations.remove(conversationId)
     val job = scope.launch(start = CoroutineStart.LAZY) {
       try {
-        executeTurnInternal(conversationId, accountId, userText, appendUserMessage, isResume)
+        executeTurnInternal(conversationId, accountId, userText, appendUserMessage, isResume, seedVariants)
       } catch (_: CancellationException) {
         // Respect stop/steer cancellation cleanly.
       } catch (t: Throwable) {
@@ -712,6 +920,7 @@ class RunManager @Inject constructor(
     userText: String,
     appendUserMessage: Boolean,
     isResume: Boolean = false,
+    seedVariants: List<ChatMessageVariant> = emptyList(),
   ) {
     val conv = loadConversationAny(conversationId) ?: return
     val isIncog = conv.isIncognito || isIncognito(conversationId)
@@ -1390,7 +1599,20 @@ class RunManager @Inject constructor(
     }
 
     withContext(NonCancellable) {
-      val finalMsg = currentStreamingMessage(done = true).copy(providerLabel = activeProviderId.displayName)
+      val baseMsg = currentStreamingMessage(done = true).copy(providerLabel = activeProviderId.displayName)
+      val finalMsg = if (seedVariants.isNotEmpty() && baseMsg.content.isNotBlank()) {
+        val mergedVariants = seedVariants + ChatMessageVariant(
+          content = baseMsg.content,
+          reasoningContent = baseMsg.reasoningContent,
+          modelId = baseMsg.modelId,
+          createdAtMs = System.currentTimeMillis(),
+        )
+        baseMsg.copy(variants = mergedVariants, activeVariantIndex = mergedVariants.lastIndex)
+      } else if (seedVariants.isNotEmpty()) {
+        baseMsg.copy(variants = seedVariants, activeVariantIndex = seedVariants.lastIndex)
+      } else {
+        baseMsg
+      }
       saveMessageAny(accountId, finalMsg)
       val nextTaskStatus = when {
         providerError == null -> "idle"

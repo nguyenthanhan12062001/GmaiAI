@@ -2,6 +2,7 @@ package com.nexo.mailai.feature.inbox.impl
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.nexo.mailai.core.common.FollowUpState
 import com.nexo.mailai.core.common.isAuthError
 import com.nexo.mailai.core.database.UserPreferencesDataSource
 import com.nexo.mailai.core.model.MailAccount
@@ -10,6 +11,7 @@ import com.nexo.mailai.core.model.MailLabel
 import com.nexo.mailai.core.model.MailThreadSummary
 import com.nexo.mailai.core.model.OutboxItem
 import com.nexo.mailai.core.model.SwipeAction
+import com.nexo.mailai.feature.assistant.api.AiTextHelper
 import com.nexo.mailai.feature.auth.api.AuthRepository
 import com.nexo.mailai.feature.inbox.api.MailRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -21,6 +23,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -50,6 +53,12 @@ data class InboxUiState(
   val errorMessage: String? = null,
   val isAuthError: Boolean = false,
   val selectedThreadIds: Set<String> = emptySet(),
+  // G6 Follow-up filter
+  val followUpFilter: FollowUpState? = null,
+  // G7 Natural-language Gmail search
+  val isTranslatingQuery: Boolean = false,
+  val translatedGmailQuery: String? = null,
+  val nlQueryError: String? = null,
 ) {
   val isSelectionMode: Boolean get() = selectedThreadIds.isNotEmpty()
 }
@@ -74,6 +83,11 @@ sealed interface InboxUiEvent {
   data object BulkMarkRead : InboxUiEvent
   data class BulkApplyLabel(val labelId: String, val labelName: String) : InboxUiEvent
   data class UndoAction(val token: String) : InboxUiEvent
+  // G6 & G7
+  data class SetFollowUpFilter(val filter: FollowUpState?) : InboxUiEvent
+  data object TranslateNaturalSearch : InboxUiEvent
+  data class ApplyTranslatedQuery(val query: String) : InboxUiEvent
+  data object ClearTranslatedQuery : InboxUiEvent
 }
 
 sealed interface InboxEffect {
@@ -88,6 +102,7 @@ class InboxViewModel @Inject constructor(
   private val authRepo: AuthRepository,
   private val mailRepo: MailRepository,
   private val prefs: UserPreferencesDataSource,
+  private val aiTextHelper: AiTextHelper,
 ) : ViewModel() {
 
   private val _uiState = MutableStateFlow(InboxUiState())
@@ -172,6 +187,9 @@ class InboxViewModel @Inject constructor(
             nextPageToken = null,
             errorMessage = null,
             isAuthError = false,
+            followUpFilter = null,
+            translatedGmailQuery = null,
+            nlQueryError = null,
           )
         }
         folderFlow.value = event.folder to event.customLabelId
@@ -180,7 +198,13 @@ class InboxViewModel @Inject constructor(
         }
       }
       is InboxUiEvent.SearchChanged -> {
-        _uiState.update { it.copy(searchQuery = event.query) }
+        _uiState.update {
+          it.copy(
+            searchQuery = event.query,
+            translatedGmailQuery = null,
+            nlQueryError = null,
+          )
+        }
         searchJob?.cancel()
         if (accountId != null) {
           searchJob = viewModelScope.launch {
@@ -254,6 +278,45 @@ class InboxViewModel @Inject constructor(
           if (accountId != null) refreshInternal(accountId, showSpinner = false, refreshLabels = false)
         }
       }
+      is InboxUiEvent.SetFollowUpFilter -> _uiState.update { it.copy(followUpFilter = event.filter) }
+      InboxUiEvent.TranslateNaturalSearch -> {
+        val raw = _uiState.value.searchQuery.trim()
+        if (raw.isNotBlank() && !_uiState.value.isTranslatingQuery) {
+          viewModelScope.launch {
+            _uiState.update { it.copy(isTranslatingQuery = true, nlQueryError = null) }
+            val p = prefs.preferences.first()
+            aiTextHelper.translateSearchQuery(raw, p.aiProvider, p.kiloModelId)
+              .onSuccess { gmailQ ->
+                _uiState.update {
+                  it.copy(
+                    isTranslatingQuery = false,
+                    translatedGmailQuery = gmailQ.ifBlank { null },
+                    nlQueryError = if (gmailQ.isBlank()) "Không dịch được truy vấn phù hợp." else null,
+                  )
+                }
+              }
+              .onFailure { err ->
+                _uiState.update {
+                  it.copy(
+                    isTranslatingQuery = false,
+                    nlQueryError = err.localizedMessage ?: "Không thể dịch tìm kiếm bằng AI.",
+                  )
+                }
+              }
+          }
+        }
+      }
+      is InboxUiEvent.ApplyTranslatedQuery -> {
+        val q = event.query.trim()
+        if (q.isNotBlank()) {
+          _uiState.update { it.copy(searchQuery = q, translatedGmailQuery = null, nlQueryError = null) }
+          searchJob?.cancel()
+          if (accountId != null) {
+            refreshInternal(accountId, showSpinner = true, refreshLabels = false)
+          }
+        }
+      }
+      InboxUiEvent.ClearTranslatedQuery -> _uiState.update { it.copy(translatedGmailQuery = null, nlQueryError = null) }
     }
   }
 

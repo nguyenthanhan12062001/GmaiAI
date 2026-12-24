@@ -27,6 +27,7 @@ android {
 dependencies {
   api(project(":feature:inbox:api"))
   implementation(project(":feature:auth:api"))
+  implementation(project(":feature:assistant:api"))
   implementation(project(":core:designsystem"))
   implementation(project(":core:database"))
   implementation(project(":core:network"))

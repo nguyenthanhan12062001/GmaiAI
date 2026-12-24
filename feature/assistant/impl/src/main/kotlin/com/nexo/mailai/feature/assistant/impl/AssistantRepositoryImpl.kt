@@ -10,6 +10,8 @@ import com.nexo.mailai.core.database.ChatDao
 import com.nexo.mailai.core.database.ChatFolderDao
 import com.nexo.mailai.core.database.ChatFolderEntity
 import com.nexo.mailai.core.database.ChatMessageEntity
+import com.nexo.mailai.core.database.PromptTemplateDao
+import com.nexo.mailai.core.database.PromptTemplateEntity
 import com.nexo.mailai.core.database.QueuedMessageEntity
 import com.nexo.mailai.core.database.ReminderDao
 import com.nexo.mailai.core.database.ReminderEntity
@@ -25,9 +27,11 @@ import com.nexo.mailai.core.model.ChatFolder
 import com.nexo.mailai.core.model.ChatHistoryMatch
 import com.nexo.mailai.core.model.ChatMemoryReceipt
 import com.nexo.mailai.core.model.ChatMessage
+import com.nexo.mailai.core.model.ChatMessageVariant
 import com.nexo.mailai.core.model.EmailCitation
 import com.nexo.mailai.core.model.MessageRole
 import com.nexo.mailai.core.model.PendingAction
+import com.nexo.mailai.core.model.PromptTemplate
 import com.nexo.mailai.core.model.QueuedUserMessage
 import com.nexo.mailai.core.model.ReminderItem
 import com.nexo.mailai.core.model.ReminderRepeat
@@ -62,6 +66,7 @@ class AssistantRepositoryImpl @Inject constructor(
   private val reminderDao: ReminderDao,
   private val usageStatDao: UsageStatDao,
   private val usageEventDao: UsageEventDao,
+  private val promptTemplateDao: PromptTemplateDao,
   private val json: Json,
   private val dispatchers: AppDispatchers,
 ) : AssistantRepository {
@@ -110,6 +115,44 @@ class AssistantRepositoryImpl @Inject constructor(
 
   suspend fun setMessageFeedback(id: String, feedback: String?) = withContext(dispatchers.io) {
     chatDao.setMessageFeedback(id, feedback)
+  }
+
+  suspend fun updateMessageVariantSelection(
+    id: String,
+    variant: ChatMessageVariant,
+    variants: List<ChatMessageVariant>,
+    activeIndex: Int,
+  ) = withContext(dispatchers.io) {
+    chatDao.updateMessageVariantSelection(
+      id = id,
+      content = variant.content,
+      reasoningContent = variant.reasoningContent,
+      modelId = variant.modelId,
+      variantsJson = json.encodeToString(variants),
+      activeVariantIndex = activeIndex,
+    )
+  }
+
+  fun observePromptTemplates(accountId: String): Flow<List<PromptTemplate>> =
+    promptTemplateDao.observeTemplates(accountId).map { list ->
+      list.map { PromptTemplate(it.id, it.accountId, it.title, it.content, it.category, it.updatedAtMs) }
+    }
+
+  suspend fun upsertPromptTemplate(template: PromptTemplate) = withContext(dispatchers.io) {
+    promptTemplateDao.upsert(
+      PromptTemplateEntity(
+        id = template.id,
+        accountId = template.accountId,
+        title = template.title.trim().take(60),
+        content = template.content.trim().take(2_000),
+        category = template.category.ifBlank { "general" },
+        updatedAtMs = System.currentTimeMillis(),
+      ),
+    )
+  }
+
+  suspend fun deletePromptTemplate(id: String) = withContext(dispatchers.io) {
+    promptTemplateDao.deleteById(id)
   }
 
   suspend fun findConversationIdsMatchingContent(accountId: String, query: String): Set<String> =
@@ -693,6 +736,8 @@ private fun ChatMessageEntity.toDomain(json: Json) = ChatMessage(
   cacheReported = cacheReported,
   reasoningContent = reasoningContent,
   contextSummary = contextSummary,
+  variants = runCatching { json.decodeFromString<List<ChatMessageVariant>>(variantsJson) }.getOrDefault(emptyList()),
+  activeVariantIndex = activeVariantIndex,
 )
 
 private fun ChatMessage.toEntity(accountId: String, json: Json) = ChatMessageEntity(
@@ -727,6 +772,8 @@ private fun ChatMessage.toEntity(accountId: String, json: Json) = ChatMessageEnt
   cacheReported = cacheReported,
   reasoningContent = reasoningContent,
   contextSummary = contextSummary,
+  variantsJson = json.encodeToString(variants),
+  activeVariantIndex = activeVariantIndex,
 )
 
 private fun UsageEventEntity.toDomain() = UsageEventRecord(

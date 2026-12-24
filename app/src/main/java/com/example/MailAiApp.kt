@@ -85,6 +85,12 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
+private data class SyncScheduleKey(
+  val enabled: Boolean,
+  val intervalMinutes: Int,
+  val wifiOnly: Boolean,
+)
+
 @HiltViewModel
 class AppRootViewModel @Inject constructor(
   @ApplicationContext private val appContext: Context,
@@ -96,10 +102,10 @@ class AppRootViewModel @Inject constructor(
     viewModelScope.launch { reminderScheduler.rescheduleAllActive() }
     viewModelScope.launch {
       prefsSource.preferences
-        .map { Triple(it.syncEnabled, it.syncIntervalMinutes, it.syncWifiOnly) }
+        .map { SyncScheduleKey(it.syncEnabled || it.dailyBriefingEnabled, it.syncIntervalMinutes, it.syncWifiOnly) }
         .distinctUntilChanged()
-        .collect { (enabled, interval, wifiOnly) ->
-          MailSyncScheduler.apply(appContext, enabled, interval, wifiOnly)
+        .collect { key ->
+          MailSyncScheduler.apply(appContext, key.enabled, key.intervalMinutes, key.wifiOnly)
         }
     }
   }
@@ -151,6 +157,7 @@ fun MailAiApp(
     var reLoginEmail by remember { mutableStateOf<String?>(null) }
     var pendingAskThread by remember { mutableStateOf<Pair<String, String>?>(null) }
     var pendingContactBrief by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var pendingAiPrompt by remember { mutableStateOf<String?>(null) }
 
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -236,6 +243,8 @@ fun MailAiApp(
             onConsumePendingAskThread = { pendingAskThread = null },
             pendingContactBrief = pendingContactBrief,
             onConsumePendingContactBrief = { pendingContactBrief = null },
+            pendingAiPrompt = pendingAiPrompt,
+            onConsumePendingAiPrompt = { pendingAiPrompt = null },
             pendingConversationId = pendingConversationId,
             onConsumePendingConversation = onConsumePendingConversation,
             pendingOpenTab = pendingOpenTab,
@@ -269,6 +278,10 @@ fun MailAiApp(
               pendingContactBrief = email to name
               navController.popBackStack()
             },
+            onAskAiPrompt = { prompt ->
+              pendingAiPrompt = prompt
+              navController.popBackStack()
+            },
           )
         }
 
@@ -295,6 +308,7 @@ fun MailAiApp(
               navController.navigate(AuthRoute)
             },
             onOpenAbout = { navController.navigate(AboutRoute) },
+            versionName = buildMeta.versionName,
           )
         }
 
@@ -325,6 +339,8 @@ private fun MainWorkspaceShell(
   onConsumePendingAskThread: () -> Unit = {},
   pendingContactBrief: Pair<String, String>? = null,
   onConsumePendingContactBrief: () -> Unit = {},
+  pendingAiPrompt: String? = null,
+  onConsumePendingAiPrompt: () -> Unit = {},
   pendingConversationId: String? = null,
   onConsumePendingConversation: () -> Unit = {},
   pendingOpenTab: String? = null,
@@ -377,6 +393,14 @@ private fun MainWorkspaceShell(
         AssistantUiEvent.SendPromptDirectly("Hãy tóm tắt hồ sơ liên hệ và các trao đổi gần đây với $name <$email>."),
       )
       onConsumePendingContactBrief()
+    }
+  }
+
+  LaunchedEffect(pendingAiPrompt) {
+    pendingAiPrompt?.takeIf { it.isNotBlank() }?.let { prompt ->
+      selectedTab = MainTab.CHAT
+      assistantVm.onEvent(AssistantUiEvent.SendPromptDirectly(prompt))
+      onConsumePendingAiPrompt()
     }
   }
 
@@ -548,6 +572,10 @@ private fun MainWorkspaceShell(
                     assistantVm.onEvent(
                       AssistantUiEvent.SendPromptDirectly("Hãy tóm tắt hồ sơ liên hệ và các trao đổi gần đây với $name <$email>."),
                     )
+                  },
+                  onAskAiPrompt = { prompt ->
+                    selectedTab = MainTab.CHAT
+                    assistantVm.onEvent(AssistantUiEvent.SendPromptDirectly(prompt))
                   },
                 )
               }

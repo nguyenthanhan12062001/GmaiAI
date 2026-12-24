@@ -4,7 +4,7 @@ Tài liệu này mô tả cách vận hành thực tế trên Google Cloud / Git
 
 ## 1. Cấu hình hiện tại trong AI Studio
 - **Package Name:** `com.nexo.mailai`
-- **Firebase Project ID:** `gen-lang-client-0255705019` (Number: `610215420965`)
+- **Firebase Project ID:** `gen-lang-client-0017548430` (Number: `282392356033`)
 - **OAuth Scopes:** `openid`, `email`, `profile`, `https://www.googleapis.com/auth/gmail.modify` (chỉ chuyển vào Thùng rác, không xóa vĩnh viễn).
 - **App Check:** `configureAppCheck(this, intent)` chạy trong `MainActivity.onCreate()` trước `setContent` (Debug dùng `DebugAppCheckProviderFactory` với `.commit()`; Release dùng `recaptcha_site_key`).
 

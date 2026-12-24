@@ -138,6 +138,8 @@ data class ChatMessageEntity(
   val cacheReported: Boolean = false,
   val reasoningContent: String? = null,
   val contextSummary: String? = null,
+  val variantsJson: String = "[]",
+  val activeVariantIndex: Int = 0,
 )
 
 @Entity(
@@ -255,4 +257,31 @@ data class UsageEventEntity(
   val reasoningTokens: Long? = null,
   val cacheReported: Boolean = false,
   val createdAtMs: Long,
+)
+
+@Entity(
+  tableName = "thread_ai_cache",
+  primaryKeys = ["accountId", "threadId", "kind"],
+  indices = [Index(value = ["accountId", "updatedAtMs"])],
+)
+data class ThreadAiCacheEntity(
+  val accountId: String,
+  val threadId: String,
+  val kind: String, // "phishing" | "smart_card" | "smart_replies" | "translate"
+  val lastMessageKey: String,
+  val payloadJson: String,
+  val updatedAtMs: Long,
+)
+
+@Entity(
+  tableName = "prompt_templates",
+  indices = [Index(value = ["accountId", "updatedAtMs"])],
+)
+data class PromptTemplateEntity(
+  @PrimaryKey val id: String,
+  val accountId: String,
+  val title: String,
+  val content: String,
+  val category: String = "general",
+  val updatedAtMs: Long,
 )
