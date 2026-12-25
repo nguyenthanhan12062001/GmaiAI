@@ -16,6 +16,7 @@ import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.TextPart
 import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.Tool
+import com.google.firebase.ai.type.UnknownException
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
@@ -141,12 +142,7 @@ class GeminiAiLogicProvider @Inject constructor(
   )
 
   override fun stream(request: LlmRequest): Flow<StreamEvent> = flow {
-    val primaryId = request.modelId.takeIf { it == GEMINI_FALLBACK_MODEL } ?: GEMINI_PRIMARY_MODEL
-    val primaryLevel = if (request.disableThinking || primaryId == GEMINI_FALLBACK_MODEL) {
-      ThinkingLevel.MINIMAL
-    } else {
-      ThinkingLevel.LOW
-    }
+    val (primaryId, primaryLevel) = resolveGeminiModelAndThinking(request.modelId, request.disableThinking)
     val canFailover = primaryId != GEMINI_FALLBACK_MODEL
 
     val normalized = CompatHistory.normalize(request.messages)
@@ -201,7 +197,15 @@ class GeminiAiLogicProvider @Inject constructor(
       throw e
     } catch (e: Exception) {
       if (!canFailover || emittedAnyOutput || !isTransientAiFailure(e)) {
-        Log.e(TAG, "Gemini call failed (non-transient or post-stream)", e)
+        val causeSummary = e.cause?.let { "${it::class.simpleName}: ${it.message}" } ?: "none"
+        Log.e(TAG, "Gemini call failed (type=${e::class.simpleName}, cause=$causeSummary)", e)
+        if (e is UnknownException) {
+          val detail = e.cause?.message?.takeIf { it.isNotBlank() }
+            ?: e.cause?.let { it::class.simpleName }
+          if (detail != null) {
+            throw IllegalStateException("Lỗi Gemini không xác định: $detail", e)
+          }
+        }
         throw e
       }
       Log.w(TAG, "Primary model $primaryId hit transient failure; failing over", e)
@@ -393,36 +397,44 @@ class GeminiAiLogicProvider @Inject constructor(
       when (msg.role) {
         LlmRole.SYSTEM -> i++
         LlmRole.USER -> {
-          add(content("user") { text(msg.text.ifBlank { " " }) })
+          add(
+            content("user") {
+              text(msg.text.ifBlank { " " })
+              msg.images.forEach { img ->
+                inlineData(img.bytes, img.mimeType)
+              }
+            },
+          )
           i++
         }
         LlmRole.ASSISTANT -> {
           val preserveNative = msg.sourceProvider == AiProviderId.GEMINI && msg.sourceModelId == activeModelId
-          add(
-            content("model") {
-              if (preserveNative && msg.providerParts.isNotEmpty()) {
-                msg.providerParts.forEach { p ->
-                  when (p) {
-                    is ProviderTurnPart.Text -> {
-                      if (p.isThought || !p.thoughtSignature.isNullOrEmpty()) {
-                        part(TextPart.createWithThinking(p.text, p.isThought, p.thoughtSignature))
-                      } else if (p.text.isNotEmpty()) {
-                        text(p.text)
-                      }
-                    }
-                    is ProviderTurnPart.ToolCall -> {
-                      part(toFunctionCallPart(p.call, preserveSignature = true))
+          val built = content("model") {
+            if (preserveNative && msg.providerParts.isNotEmpty()) {
+              msg.providerParts.forEach { p ->
+                when (p) {
+                  is ProviderTurnPart.Text -> {
+                    if (p.isThought || !p.thoughtSignature.isNullOrEmpty()) {
+                      part(TextPart.createWithThinking(p.text, p.isThought, p.thoughtSignature))
+                    } else if (p.text.isNotEmpty()) {
+                      text(p.text)
                     }
                   }
-                }
-              } else {
-                if (msg.text.isNotBlank()) text(msg.text)
-                msg.toolCalls.forEach { call ->
-                  part(toFunctionCallPart(call, preserveSignature = false))
+                  is ProviderTurnPart.ToolCall -> {
+                    part(toFunctionCallPart(p.call, preserveSignature = true))
+                  }
                 }
               }
-            },
-          )
+            } else {
+              if (msg.text.isNotBlank()) text(msg.text)
+              msg.toolCalls.forEach { call ->
+                part(toFunctionCallPart(call, preserveSignature = false))
+              }
+            }
+          }
+          if (built.parts.isNotEmpty()) {
+            add(built)
+          }
           i++
         }
         LlmRole.TOOL -> {
@@ -491,6 +503,21 @@ class GeminiAiLogicProvider @Inject constructor(
     return false
   }
 }
+
+/**
+ * Selects a compatible (modelId, ThinkingLevel) pair for Firebase AI Logic.
+ * gemini-4-hydrogen rejects ThinkingLevel.MINIMAL with HTTP 400, so disableThinking routes
+ * to gemini-3.5-flash-lite with ThinkingLevel.MINIMAL instead.
+ */
+internal fun resolveGeminiModelAndThinking(
+  requestedModelId: String,
+  disableThinking: Boolean,
+): Pair<String, ThinkingLevel> =
+  if (requestedModelId == GEMINI_FALLBACK_MODEL || disableThinking) {
+    GEMINI_FALLBACK_MODEL to ThinkingLevel.MINIMAL
+  } else {
+    GEMINI_PRIMARY_MODEL to ThinkingLevel.LOW
+  }
 
 /**
  * Watches a streaming call using chunk-inactivity and thinking-only thresholds instead of a

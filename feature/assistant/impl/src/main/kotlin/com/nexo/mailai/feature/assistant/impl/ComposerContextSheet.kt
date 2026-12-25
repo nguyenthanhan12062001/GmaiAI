@@ -67,8 +67,8 @@ fun ComposerContextSheet(
   }
   val docPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
     if (uri != null) {
-      val name = uri.lastPathSegment?.substringAfterLast('/') ?: "Tệp đính kèm"
-      onAttachFile(ContextAttachmentChip(uri.toString(), "file", name.take(28), uri.toString()))
+      val name = com.nexo.mailai.core.network.OutboxAttachmentHelper.resolveDisplayName(context, uri, "Tệp đính kèm")
+      onAttachFile(ContextAttachmentChip(uri.toString(), "file", name.take(40), uri.toString()))
       onDismiss()
     }
   }

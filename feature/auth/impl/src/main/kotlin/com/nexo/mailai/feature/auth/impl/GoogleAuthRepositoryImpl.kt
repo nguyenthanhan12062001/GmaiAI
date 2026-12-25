@@ -173,6 +173,25 @@ class GoogleAuthRepositoryImpl @Inject constructor(
         makeActive = makeActive,
         guestAccountId = GUEST_ACCOUNT_ID,
       )
+      if (account.accountId != GUEST_ACCOUNT_ID) {
+        withContext(dispatchers.io) {
+          runCatching {
+            val workspaceRoot = java.io.File(context.filesDir, "workspace")
+            val fromDir = java.io.File(workspaceRoot, GUEST_ACCOUNT_ID.replace(Regex("[^a-zA-Z0-9._-]"), "_"))
+            val toDir = java.io.File(workspaceRoot, account.accountId.replace(Regex("[^a-zA-Z0-9._-]"), "_"))
+            if (fromDir.exists() && fromDir.isDirectory) {
+              toDir.mkdirs()
+              fromDir.listFiles()?.forEach { child ->
+                val dest = java.io.File(toDir, child.name)
+                if (!dest.exists()) {
+                  child.copyRecursively(dest, overwrite = false)
+                }
+              }
+              fromDir.deleteRecursively()
+            }
+          }
+        }
+      }
       if (makeActive) {
         prefs.setActiveAccount(account.accountId)
       }

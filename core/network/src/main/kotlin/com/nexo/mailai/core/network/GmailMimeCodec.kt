@@ -13,6 +13,12 @@ data class UnsubscribeInfo(
   val oneClickPost: Boolean = false,
 )
 
+data class MimeAttachment(
+  val fileName: String,
+  val mimeType: String,
+  val bytes: ByteArray,
+)
+
 /**
  * Pure-Kotlin codec converting Gmail REST payloads and building RFC 2822 raw messages.
  * Uses pure-Kotlin Base64/Base64URL so it runs identically on API 24+ and JVM unit tests.
@@ -53,8 +59,11 @@ object GmailMimeCodec {
 
   fun encodeBase64Url(raw: String): String = encodeBytes(raw.toByteArray(Charsets.UTF_8), BASE64_URL, pad = false)
 
-  fun encodeBase64Mime(raw: String): String {
-    val b64 = encodeBytes(raw.toByteArray(Charsets.UTF_8), BASE64_STD, pad = true)
+  fun encodeBase64Mime(raw: String): String =
+    encodeBase64MimeBytes(raw.toByteArray(Charsets.UTF_8))
+
+  fun encodeBase64MimeBytes(bytes: ByteArray): String {
+    val b64 = encodeBytes(bytes, BASE64_STD, pad = true)
     return b64.chunked(76).joinToString("\r\n")
   }
 
@@ -86,35 +95,67 @@ object GmailMimeCodec {
     body: String,
     inReplyTo: String? = null,
     htmlBody: String? = null,
+    attachments: List<MimeAttachment> = emptyList(),
   ): String = buildString {
     append("From: ").append(fromEmail.trim()).append("\r\n")
     append("To: ").append(to.joinToString(", ") { it.trim() }).append("\r\n")
     if (cc.isNotEmpty()) append("Cc: ").append(cc.joinToString(", ") { it.trim() }).append("\r\n")
     if (bcc.isNotEmpty()) append("Bcc: ").append(bcc.joinToString(", ") { it.trim() }).append("\r\n")
     append("Subject: ").append(encodeMimeHeader(subject)).append("\r\n")
-    if (!inReplyTo.isNullOrBlank()) {
-      append("In-Reply-To: ").append(inReplyTo.trim()).append("\r\n")
-      append("References: ").append(inReplyTo.trim()).append("\r\n")
+    val cleanReplyId = inReplyTo?.replace("\r", " ")?.replace("\n", " ")?.trim()?.takeIf { it.isNotBlank() }
+    if (cleanReplyId != null) {
+      append("In-Reply-To: ").append(cleanReplyId).append("\r\n")
+      append("References: ").append(cleanReplyId).append("\r\n")
     }
     append("MIME-Version: 1.0\r\n")
+
+    val validAttachments = attachments.filter { it.bytes.isNotEmpty() }
+    val seed = abs(subject.hashCode() xor body.hashCode() xor validAttachments.size)
+    if (validAttachments.isNotEmpty()) {
+      val mixedBoundary = "mailai_mix_$seed"
+      append("Content-Type: multipart/mixed; boundary=\"$mixedBoundary\"\r\n\r\n")
+      append("--$mixedBoundary\r\n")
+      appendBodyPart(body, htmlBody, seed)
+      append("\r\n")
+      for (att in validAttachments) {
+        val safeName = sanitizeAttachmentName(att.fileName)
+        val encodedName = encodeMimeHeader(safeName)
+        val safeMime = att.mimeType.ifBlank { "application/octet-stream" }
+          .replace("\r", "").replace("\n", "").trim()
+        append("--$mixedBoundary\r\n")
+        append("Content-Type: $safeMime; name=\"$encodedName\"\r\n")
+        append("Content-Disposition: attachment; filename=\"$encodedName\"\r\n")
+        append("Content-Transfer-Encoding: base64\r\n\r\n")
+        append(encodeBase64MimeBytes(att.bytes)).append("\r\n\r\n")
+      }
+      append("--$mixedBoundary--\r\n")
+    } else {
+      appendBodyPart(body, htmlBody, seed)
+    }
+  }
+
+  private fun StringBuilder.appendBodyPart(body: String, htmlBody: String?, seed: Int) {
     if (!htmlBody.isNullOrBlank()) {
-      val boundary = "mailai_alt_${abs(subject.hashCode() xor body.hashCode())}"
-      append("Content-Type: multipart/alternative; boundary=\"$boundary\"\r\n\r\n")
-      append("--$boundary\r\n")
+      val altBoundary = "mailai_alt_$seed"
+      append("Content-Type: multipart/alternative; boundary=\"$altBoundary\"\r\n\r\n")
+      append("--$altBoundary\r\n")
       append("Content-Type: text/plain; charset=\"UTF-8\"\r\n")
       append("Content-Transfer-Encoding: base64\r\n\r\n")
       append(encodeBase64Mime(body)).append("\r\n\r\n")
-      append("--$boundary\r\n")
+      append("--$altBoundary\r\n")
       append("Content-Type: text/html; charset=\"UTF-8\"\r\n")
       append("Content-Transfer-Encoding: base64\r\n\r\n")
       append(encodeBase64Mime(htmlBody)).append("\r\n\r\n")
-      append("--$boundary--\r\n")
+      append("--$altBoundary--\r\n")
     } else {
       append("Content-Type: text/plain; charset=\"UTF-8\"\r\n")
       append("Content-Transfer-Encoding: base64\r\n\r\n")
-      append(encodeBase64Mime(body))
+      append(encodeBase64Mime(body)).append("\r\n")
     }
   }
+
+  private fun sanitizeAttachmentName(name: String): String =
+    name.replace(Regex("""[\\/"\r\n\t]+"""), "_").trim().take(120).ifBlank { "attachment.bin" }
 
   private fun encodeMimeHeader(value: String): String {
     if (value.all { it.code < 128 }) return value.replace("\r", " ").replace("\n", " ")

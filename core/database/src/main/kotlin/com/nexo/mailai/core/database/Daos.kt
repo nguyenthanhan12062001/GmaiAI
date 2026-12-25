@@ -42,6 +42,12 @@ interface AccountDao {
   @Query("UPDATE prompt_templates SET accountId = :toAccountId WHERE accountId = :fromAccountId")
   suspend fun migratePromptTemplatesAccount(fromAccountId: String, toAccountId: String)
 
+  @Query("UPDATE tracked_records SET accountId = :toAccountId WHERE accountId = :fromAccountId")
+  suspend fun migrateTrackedRecordsAccount(fromAccountId: String, toAccountId: String)
+
+  @Query("UPDATE mail_merge_jobs SET accountId = :toAccountId WHERE accountId = :fromAccountId")
+  suspend fun migrateMailMergeJobsAccount(fromAccountId: String, toAccountId: String)
+
   @Transaction
   suspend fun upsertAndMigrateGuestData(
     account: AccountEntity,
@@ -54,6 +60,8 @@ interface AccountDao {
       migrateMemoriesAccount(guestAccountId, account.accountId)
       migrateRemindersAccount(guestAccountId, account.accountId)
       migratePromptTemplatesAccount(guestAccountId, account.accountId)
+      migrateTrackedRecordsAccount(guestAccountId, account.accountId)
+      migrateMailMergeJobsAccount(guestAccountId, account.accountId)
     }
     upsert(account)
     if (makeActive) {
@@ -126,8 +134,11 @@ interface MailDao {
   @Query("SELECT * FROM mail_threads WHERE accountId = :accountId AND folderKey = 'INBOX' ORDER BY isImportant DESC, isUnread DESC, timestampMs DESC LIMIT :limit")
   suspend fun getTopInboxThreads(accountId: String, limit: Int): List<MailThreadEntity>
 
-  @Query("SELECT * FROM mail_threads WHERE accountId = :accountId AND (senderEmail LIKE '%' || :query || '%' OR senderName LIKE '%' || :query || '%') GROUP BY senderEmail ORDER BY MAX(timestampMs) DESC LIMIT :limit")
+  @Query("SELECT * FROM mail_threads WHERE accountId = :accountId AND (senderEmail LIKE '%' || :query || '%' ESCAPE '\\' OR senderName LIKE '%' || :query || '%' ESCAPE '\\') GROUP BY senderEmail ORDER BY MAX(timestampMs) DESC LIMIT :limit")
   suspend fun searchSenders(accountId: String, query: String, limit: Int): List<MailThreadEntity>
+
+  @Query("SELECT * FROM mail_threads WHERE accountId = :accountId ORDER BY timestampMs DESC LIMIT :limit")
+  suspend fun getRecentCachedThreads(accountId: String, limit: Int): List<MailThreadEntity>
 }
 
 @Dao
@@ -150,8 +161,17 @@ interface OutboxDao {
   @Query("DELETE FROM outbox WHERE accountId = :accountId")
   suspend fun clearAccount(accountId: String)
 
+  @Query("SELECT * FROM outbox WHERE id = :id LIMIT 1")
+  suspend fun getById(id: String): OutboxEntity?
+
+  @Query("UPDATE outbox SET status = 'SENDING' WHERE id = :id AND status IN ('PENDING', 'FAILED')")
+  suspend fun claimForSending(id: String): Int
+
   @Query("SELECT * FROM outbox WHERE status = 'PENDING' AND scheduledAtMs > 0 AND scheduledAtMs <= :nowMs ORDER BY scheduledAtMs ASC")
   suspend fun getDueScheduledItems(nowMs: Long): List<OutboxEntity>
+
+  @Query("SELECT * FROM outbox WHERE status IN ('PENDING', 'FAILED') AND (scheduledAtMs = 0 OR scheduledAtMs <= :nowMs) ORDER BY createdAtMs ASC")
+  suspend fun getDueItems(nowMs: Long): List<OutboxEntity>
 }
 
 @Dao
@@ -447,4 +467,99 @@ interface PromptTemplateDao {
 
   @Query("DELETE FROM prompt_templates WHERE id = :id")
   suspend fun deleteById(id: String)
+}
+
+@Dao
+interface TrackedRecordDao {
+  @Query("SELECT * FROM tracked_records WHERE accountId = :accountId AND type = :type ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, dueAtMs ASC, updatedAtMs DESC")
+  fun observeByType(accountId: String, type: String): Flow<List<TrackedRecordEntity>>
+
+  @Query("SELECT * FROM tracked_records WHERE accountId = :accountId AND type = :type ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, dueAtMs ASC, updatedAtMs DESC")
+  suspend fun getByType(accountId: String, type: String): List<TrackedRecordEntity>
+
+  @Query("SELECT * FROM tracked_records WHERE accountId = :accountId AND status = 'open' AND type = :type ORDER BY dueAtMs ASC")
+  suspend fun getOpenByType(accountId: String, type: String): List<TrackedRecordEntity>
+
+  @Query("SELECT * FROM tracked_records WHERE type = 'waiting_reply' AND status = 'open' AND dueAtMs > 0 AND dueAtMs <= :nowMs ORDER BY dueAtMs ASC")
+  suspend fun getDueWaitingReplies(nowMs: Long): List<TrackedRecordEntity>
+
+  @Query("SELECT * FROM tracked_records WHERE id = :id LIMIT 1")
+  suspend fun getById(id: String): TrackedRecordEntity?
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsert(entity: TrackedRecordEntity)
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertAll(entities: List<TrackedRecordEntity>)
+
+  @Query("UPDATE tracked_records SET status = :status, updatedAtMs = :updatedAtMs WHERE id = :id")
+  suspend fun updateStatus(id: String, status: String, updatedAtMs: Long)
+
+  @Query("DELETE FROM tracked_records WHERE id = :id")
+  suspend fun deleteById(id: String)
+}
+
+@Dao
+interface IndexedAttachmentDao {
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertAll(items: List<IndexedAttachmentEntity>)
+
+  @Query("SELECT * FROM attachment_index WHERE accountId = :accountId ORDER BY indexedAtMs DESC LIMIT :limit")
+  suspend fun listRecent(accountId: String, limit: Int): List<IndexedAttachmentEntity>
+
+  @Query(
+    """SELECT * FROM attachment_index WHERE accountId = :accountId
+       AND (fileName LIKE '%' || :query || '%' ESCAPE '\'
+         OR subject LIKE '%' || :query || '%' ESCAPE '\'
+         OR senderName LIKE '%' || :query || '%' ESCAPE '\'
+         OR extractedText LIKE '%' || :query || '%' ESCAPE '\')
+       ORDER BY indexedAtMs DESC LIMIT :limit""",
+  )
+  suspend fun search(accountId: String, query: String, limit: Int): List<IndexedAttachmentEntity>
+
+  @Query("SELECT COUNT(*) FROM attachment_index WHERE accountId = :accountId")
+  suspend fun countForAccount(accountId: String): Int
+}
+
+@Dao
+interface MailMergeDao {
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertJob(job: MailMergeJobEntity)
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertRows(rows: List<MailMergeRowEntity>)
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertRow(row: MailMergeRowEntity)
+
+  @Query("SELECT * FROM mail_merge_jobs WHERE id = :jobId LIMIT 1")
+  suspend fun getJob(jobId: String): MailMergeJobEntity?
+
+  @Query("SELECT * FROM mail_merge_jobs WHERE conversationId = :conversationId ORDER BY updatedAtMs DESC LIMIT :limit")
+  suspend fun getJobsForConversation(conversationId: String, limit: Int = 10): List<MailMergeJobEntity>
+
+  @Query("SELECT * FROM mail_merge_rows WHERE jobId = :jobId ORDER BY rowIndex ASC")
+  suspend fun getRows(jobId: String): List<MailMergeRowEntity>
+
+  @Query("SELECT * FROM mail_merge_rows WHERE jobId = :jobId AND status = 'pending' ORDER BY rowIndex ASC")
+  suspend fun getPendingRows(jobId: String): List<MailMergeRowEntity>
+
+  @Query("UPDATE mail_merge_rows SET status = 'sending' WHERE id = :rowId AND status = 'pending'")
+  suspend fun claimRowForSending(rowId: String): Int
+
+  @Query("UPDATE mail_merge_jobs SET status = :status, sentCount = :sentCount, failedCount = :failedCount, lastError = :lastError, updatedAtMs = :updatedAtMs WHERE id = :jobId")
+  suspend fun updateJobProgress(
+    jobId: String,
+    status: String,
+    sentCount: Int,
+    failedCount: Int,
+    lastError: String?,
+    updatedAtMs: Long,
+  )
+
+  @Query("DELETE FROM mail_merge_rows WHERE jobId IN (SELECT id FROM mail_merge_jobs WHERE conversationId = :conversationId)")
+  suspend fun deleteRowsForConversation(conversationId: String)
+
+  @Query("DELETE FROM mail_merge_jobs WHERE conversationId = :conversationId")
+  suspend fun deleteJobsForConversation(conversationId: String)
 }

@@ -148,6 +148,7 @@ fun ChatScreen(
   onAvatarClick: () -> Unit,
   onOpenThread: (accountId: String, threadId: String) -> Unit,
   onOpenCompose: (accountId: String, to: String, subject: String, body: String) -> Unit,
+  onAttachFileToCompose: ((accountId: String, fileUri: String, fileName: String) -> Unit)? = null,
   onRequestReLogin: () -> Unit,
   onAiRewriteInline: (suspend (String, String, String) -> Result<String>)? = null,
   modifier: Modifier = Modifier,
@@ -693,6 +694,7 @@ fun ChatScreen(
               onAiRewriteInline = onAiRewriteInline,
               onOpenThread = onOpenThread,
               onOpenCompose = onOpenCompose,
+              onAttachFileToCompose = onAttachFileToCompose,
               onOpenConversation = { onEvent(AssistantUiEvent.SelectConversation(it)) },
               onUpdateMemory = { onEvent(AssistantUiEvent.UpdateMemory(it)) },
               onToggleMemoryEnabled = { id, enabled -> onEvent(AssistantUiEvent.ToggleMemoryEnabled(id, enabled)) },
@@ -1283,6 +1285,7 @@ private fun ChatMessageBubble(
   onAiRewriteInline: (suspend (String, String, String) -> Result<String>)?,
   onOpenThread: (String, String) -> Unit,
   onOpenCompose: (String, String, String, String) -> Unit,
+  onAttachFileToCompose: ((String, String, String) -> Unit)?,
   onOpenConversation: (String) -> Unit,
   onUpdateMemory: (AiMemoryItem) -> Unit,
   onToggleMemoryEnabled: (String, Boolean) -> Unit,
@@ -1549,12 +1552,16 @@ private fun ChatMessageBubble(
           onSaveDraft = { to, cc, bcc, subj, body, atts -> onSaveInlineDraft(a, to, cc, bcc, subj, body, atts) },
           onSendDraft = { to, cc, bcc, subj, body, atts -> onSendInlineDraft(a, to, cc, bcc, subj, body, atts) },
           onOpenSentThread = a.replyToThreadId?.let { tid -> { onOpenThread(accountId, tid) } },
+          onAttachToCompose = onAttachFileToCompose?.let { cb -> { uri, name -> cb(accountId, uri, name) } },
+          onOpenThread = { tid -> onOpenThread(accountId, tid) },
+          onNotify = onNotify,
         )
       }
     }
 
     if (message.pendingActions.isNotEmpty()) {
-      if (message.pendingActions.size > 1) {
+      val batchApprovable = message.pendingActions.filter { it.toolName != "ask_user" }
+      if (batchApprovable.size > 1) {
         Surface(
           shape = MailAiChatShapes.CompactStrip,
           color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -1562,8 +1569,8 @@ private fun ChatMessageBubble(
           modifier = Modifier.fillMaxWidth(),
         ) {
           Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
-            Text("${message.pendingActions.size} thao tác chờ duyệt", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
-            TextButton(onClick = { onApproveAll(message.pendingActions) }) { Text("Duyệt tất cả") }
+            Text("${batchApprovable.size} thao tác chờ duyệt", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+            TextButton(onClick = { onApproveAll(batchApprovable) }) { Text("Duyệt tất cả") }
           }
         }
       }

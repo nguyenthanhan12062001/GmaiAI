@@ -13,6 +13,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.time.LocalDateTime
@@ -142,6 +143,62 @@ internal object AssistantExtraTools {
         ),
       )
     }
+    add(
+      ToolSchema(
+        name = "calculate_stats",
+        description = "Compute exact math expressions, sum VND/USD currency lists, and compute count/avg/min/max/median.",
+        tier = ActionTier.READ_ONLY,
+        parametersJson = buildJsonObject {
+          put("type", "object")
+          put("properties", buildJsonObject {
+            put("expression", buildJsonObject {
+              put("type", "string")
+              put("description", "Math formula e.g. 'sum(values) * 1.1' or '(1200000 + 350000) / 2'.")
+            })
+            put("values", buildJsonObject {
+              put("type", "array")
+              put("items", buildJsonObject { put("type", "string") })
+              put("description", "Numbers or currency strings like '1.250.000đ', '$49.50'.")
+            })
+            put("items", buildJsonObject {
+              put("type", "array")
+              put("items", buildJsonObject {
+                put("type", "object")
+                put("properties", buildJsonObject {
+                  put("label", buildJsonObject { put("type", "string") })
+                  put("amount", buildJsonObject { put("type", "string") })
+                })
+              })
+            })
+            put("currency", buildJsonObject { put("type", "string") })
+          })
+        },
+      ),
+    )
+    add(
+      ToolSchema(
+        name = "ask_user",
+        description = "Pause and show an interactive card with selectable option buttons so user can clarify before acting.",
+        tier = ActionTier.LIGHT_WRITE,
+        isReadOnly = false,
+        parametersJson = buildJsonObject {
+          put("type", "object")
+          put("properties", buildJsonObject {
+            put("question", buildJsonObject { put("type", "string") })
+            put("options", buildJsonObject {
+              put("type", "array")
+              put("items", buildJsonObject { put("type", "string") })
+              put("description", "2 to 5 short selectable option labels.")
+            })
+            put("allowCustom", buildJsonObject {
+              put("type", "boolean")
+              put("description", "Allow user to type custom text reply (default true).")
+            })
+          })
+          put("required", buildJsonArray { add(JsonPrimitive("question")); add(JsonPrimitive("options")) })
+        },
+      ),
+    )
   }
 
   suspend fun runSearchChats(
@@ -400,6 +457,60 @@ internal object AssistantExtraTools {
       ?: return err("Không tìm thấy lời nhắc id='$id'.")
     scheduler.cancel(id)
     return ToolExecutionResult("Đã hủy lời nhắc \"${removed.text}\".", "Đã hủy lời nhắc")
+  }
+
+  fun runAskUser(
+    conversationId: String,
+    call: LlmToolCall,
+    args: JsonObject,
+    approved: Boolean,
+  ): ToolExecutionResult {
+    val question = args.str("question").orEmpty().trim().take(180)
+    val options = runCatching {
+      args["options"]?.jsonArray?.mapNotNull {
+        it.jsonPrimitive.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() }
+      }
+    }.getOrNull().orEmpty().distinct().take(6)
+    val allowCustom = args["allowCustom"]?.jsonPrimitive?.booleanOrNull ?: true
+    if (question.isEmpty()) return err("Thiếu nội dung câu hỏi (question).")
+
+    if (!approved) {
+      if (options.isEmpty() && !allowCustom) return err("Cần ít nhất một lựa chọn cho ask_user.")
+      val normalizedPayload = buildJsonObject {
+        put("question", JsonPrimitive(question))
+        put("options", buildJsonArray { options.forEach { add(JsonPrimitive(it)) } })
+        put("allowCustom", JsonPrimitive(allowCustom))
+      }.toString()
+      val summaryText = if (options.isNotEmpty()) options.joinToString(" • ") else "Nhập câu trả lời"
+      return ToolExecutionResult(
+        outputForModel = "Đang chờ người dùng chọn câu trả lời ở thẻ bên dưới.",
+        previewForUi = "Đang hỏi: ${question.take(48)}",
+        pendingAction = PendingAction(
+          id = safeId("pa_${call.id}"),
+          conversationId = conversationId,
+          toolCallId = call.id,
+          toolName = call.name,
+          tier = ActionTier.LIGHT_WRITE,
+          title = question,
+          summary = summaryText,
+          payloadJson = normalizedPayload,
+          affectedCount = 1,
+          createdAtMs = System.currentTimeMillis(),
+        ),
+      )
+    }
+
+    val selected = args.str("selected")?.trim()
+      ?.takeIf { it.isNotEmpty() }
+      ?: args.str("answer")?.trim()?.takeIf { it.isNotEmpty() }
+      ?: options.firstOrNull()
+      ?: return err("Chưa nhận được lựa chọn của người dùng.")
+
+    return ToolExecutionResult(
+      outputForModel = "Người dùng đã trả lời cho \"$question\": \"$selected\". Hãy dựa vào lựa chọn này để tiếp tục.",
+      previewForUi = "Đã chọn: ${selected.take(60)}",
+      fullOutput = "Câu hỏi: $question\nLựa chọn: $selected",
+    )
   }
 
   private fun err(msg: String) = ToolExecutionResult(msg, msg, isError = true)

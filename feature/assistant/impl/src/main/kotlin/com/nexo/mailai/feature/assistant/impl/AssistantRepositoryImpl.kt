@@ -10,6 +10,7 @@ import com.nexo.mailai.core.database.ChatDao
 import com.nexo.mailai.core.database.ChatFolderDao
 import com.nexo.mailai.core.database.ChatFolderEntity
 import com.nexo.mailai.core.database.ChatMessageEntity
+import com.nexo.mailai.core.database.MailMergeDao
 import com.nexo.mailai.core.database.PromptTemplateDao
 import com.nexo.mailai.core.database.PromptTemplateEntity
 import com.nexo.mailai.core.database.QueuedMessageEntity
@@ -67,6 +68,8 @@ class AssistantRepositoryImpl @Inject constructor(
   private val usageStatDao: UsageStatDao,
   private val usageEventDao: UsageEventDao,
   private val promptTemplateDao: PromptTemplateDao,
+  private val mailMergeDao: MailMergeDao,
+  private val workspaceFileManager: WorkspaceFileManager,
   private val json: Json,
   private val dispatchers: AppDispatchers,
 ) : AssistantRepository {
@@ -238,6 +241,11 @@ class AssistantRepositoryImpl @Inject constructor(
     usageEventDao.deleteForConversation(id)
     chatDao.deleteMessagesForConversation(id)
     chatDao.deleteConversation(id)
+    runCatching {
+      mailMergeDao.deleteRowsForConversation(id)
+      mailMergeDao.deleteJobsForConversation(id)
+    }
+    workspaceFileManager.deleteConversationWorkspaceById(id)
   }
 
   suspend fun getMessages(conversationId: String): List<ChatMessage> = withContext(dispatchers.io) {

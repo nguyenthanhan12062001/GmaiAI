@@ -1,11 +1,13 @@
 package com.nexo.mailai.feature.assistant.impl
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.nexo.mailai.core.common.GUEST_ACCOUNT_ID
 import com.nexo.mailai.core.common.safeId
 import com.nexo.mailai.core.database.MailDao
 import com.nexo.mailai.core.database.UserPreferencesDataSource
+import com.nexo.mailai.core.network.OutboxAttachmentHelper
 import com.nexo.mailai.core.model.AiArtifact
 import com.nexo.mailai.core.model.AiMemoryItem
 import com.nexo.mailai.core.model.AiModelInfo
@@ -24,7 +26,10 @@ import com.nexo.mailai.core.model.TodoItem
 import com.nexo.mailai.core.model.UsageEventRecord
 import com.nexo.mailai.feature.auth.api.AuthRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -185,6 +190,7 @@ sealed interface AssistantEffect {
 @OptIn(ExperimentalCoroutinesApi::class)
 @HiltViewModel
 class AssistantViewModel @Inject constructor(
+  @ApplicationContext private val appContext: Context,
   private val authRepository: AuthRepository,
   private val repository: AssistantRepositoryImpl,
   private val runManager: RunManager,
@@ -553,7 +559,7 @@ class AssistantViewModel @Inject constructor(
       is AssistantUiEvent.ApproveAllPending -> {
         val convId = activeConversationId.value ?: return
         val accId = currentAccountId()
-        event.actions.forEach { a -> runManager.resolvePendingAction(convId, accId, event.messageId, a, approve = true) }
+        runManager.approveAllPending(convId, accId, event.messageId, event.actions)
       }
       is AssistantUiEvent.UpdateInlineDraftEdit -> {
         _uiState.update { it.copy(inlineDraftEdits = it.inlineDraftEdits + (event.keyId to event.editState)) }
@@ -705,16 +711,6 @@ class AssistantViewModel @Inject constructor(
       return
     }
     val chips = _uiState.value.contextChips
-    val augmented = if (chips.isEmpty()) raw else {
-      val prefix = chips.joinToString("\n") { c ->
-        when (c.kind) {
-          "label" -> "[Phạm vi nhãn Gmail: ${c.label}]"
-          "file" -> "[Tệp đính kèm ngữ cảnh: ${c.label}]"
-          else -> "[Ngữ cảnh: ${c.label}]"
-        }
-      }
-      "$prefix\n$raw"
-    }
     viewModelScope.launch {
       val accId = currentAccountId()
       val convId = activeConversationId.value ?: runManager.createNewConversation(accId).id.also {
@@ -722,6 +718,45 @@ class AssistantViewModel @Inject constructor(
       }
       composerDraftsByConvId.remove(convId)
       _uiState.update { it.copy(composerText = "", contextChips = emptyList()) }
+
+      val imageParts = mutableListOf<LlmImagePart>()
+      val augmented = if (chips.isEmpty()) {
+        raw
+      } else {
+        val contextBlocks = withContext(Dispatchers.IO) {
+          chips.map { c ->
+            when (c.kind) {
+              "label" -> "[Phạm vi nhãn Gmail: ${c.label}]"
+              "file" -> {
+                val uriStr = c.detail.ifBlank { c.id }
+                val read = OutboxAttachmentHelper.readAttachments(appContext, listOf(uriStr)).firstOrNull()
+                if (read == null) {
+                  "[Không thể đọc tệp đính kèm: ${c.label}]"
+                } else if (read.mimeType.startsWith("image/", ignoreCase = true)) {
+                  if (read.bytes.size <= 4 * 1024 * 1024) {
+                    imageParts += LlmImagePart(
+                      mimeType = read.mimeType,
+                      bytes = read.bytes,
+                      label = c.label.ifBlank { read.fileName },
+                    )
+                    "[Ảnh đính kèm: ${c.label.ifBlank { read.fileName }} (${read.bytes.size} bytes)]"
+                  } else {
+                    "[Ảnh đính kèm quá lớn (>4MB): ${c.label.ifBlank { read.fileName }}]"
+                  }
+                } else {
+                  val extracted = AttachmentTextExtractor.extract(read.fileName.ifBlank { c.label }, read.bytes)
+                  "<attached_file name=\"${c.label.ifBlank { read.fileName }}\" bytes=\"${read.bytes.size}\">\n$extracted\n</attached_file>"
+                }
+              }
+              else -> "[Ngữ cảnh: ${c.label}]"
+            }
+          }
+        }
+        "${contextBlocks.joinToString("\n\n")}\n\n$raw"
+      }
+      if (imageParts.isNotEmpty()) {
+        runManager.attachTurnImages(convId, imageParts)
+      }
       runManager.sendOrQueue(convId, accId, augmented, steerImmediately)
     }
   }

@@ -444,6 +444,22 @@ class EngineAndProvidersTest {
   }
 
   @Test
+  fun resolveGeminiModelAndThinkingAvoidsMinimalOnHydrogen() {
+    assertEquals(
+      GEMINI_PRIMARY_MODEL to com.google.firebase.ai.type.ThinkingLevel.LOW,
+      resolveGeminiModelAndThinking(GEMINI_PRIMARY_MODEL, disableThinking = false),
+    )
+    assertEquals(
+      GEMINI_FALLBACK_MODEL to com.google.firebase.ai.type.ThinkingLevel.MINIMAL,
+      resolveGeminiModelAndThinking(GEMINI_PRIMARY_MODEL, disableThinking = true),
+    )
+    assertEquals(
+      GEMINI_FALLBACK_MODEL to com.google.firebase.ai.type.ThinkingLevel.MINIMAL,
+      resolveGeminiModelAndThinking(GEMINI_FALLBACK_MODEL, disableThinking = false),
+    )
+  }
+
+  @Test
   fun kiloChunkParserSplitsThinkTagsAcrossChunksWithoutDelayingNormalText() {
     val parser = KiloChunkParser()
     val ev1 = parser.feed(json.parseToJsonElement("""{"choices":[{"delta":{"content":"<thi"}}]}"""))

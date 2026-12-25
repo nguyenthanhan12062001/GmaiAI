@@ -517,7 +517,13 @@ class KiloFreeProvider @Inject constructor(
             LlmRole.SYSTEM -> Unit
             LlmRole.USER -> add(buildJsonObject {
               put("role", "user")
-              put("content", msg.text)
+              val textWithImageNote = if (msg.images.isNotEmpty()) {
+                val labels = msg.images.joinToString(", ") { it.label.ifBlank { it.mimeType } }
+                "${msg.text}\n\n[Lưu ý hệ thống: Người dùng có đính kèm ${msg.images.size} ảnh ($labels), nhưng Kilo Free hiện không hỗ trợ đọc ảnh trực tiếp. Hãy đề nghị người dùng chuyển sang Gemini nếu cần phân tích hình ảnh.]".trim()
+              } else {
+                msg.text
+              }
+              put("content", textWithImageNote)
             })
             LlmRole.ASSISTANT -> add(buildJsonObject {
               put("role", "assistant")

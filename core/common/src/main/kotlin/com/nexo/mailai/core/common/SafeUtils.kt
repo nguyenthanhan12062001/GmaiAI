@@ -1,5 +1,6 @@
 package com.nexo.mailai.core.common
 
+import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -26,13 +27,18 @@ object SecretRedactor {
       .replace(queryKeyRegex) { "${it.groupValues[1]}[REDACTED]" }
 }
 
-/** Strips noisy HTML, tracking URLs, and long signatures before injecting email text into LLM prompts. */
+/** Strips noisy HTML, tracking URLs, and quoted reply chains before injecting email text into LLM prompts. */
 object EmailTextSanitizer {
   private val scriptStyleRegex = Regex("(?is)<(script|style)[^>]*>.*?</\\1>")
   private val htmlTagRegex = Regex("(?is)<[^>]+>")
   private val trackingUrlRegex = Regex("https?://\\S{120,}")
   private val multiSpaceRegex = Regex("[ \\t]{2,}")
   private val multiNewlineRegex = Regex("\\n{3,}")
+  private val enWroteRegex = Regex("^On\\s+.{5,140}\\s+wrote:\\s*$", RegexOption.IGNORE_CASE)
+  private val viWroteRegex = Regex("^Vào\\s+.{5,140}\\s+đã\\s+viết:\\s*$", RegexOption.IGNORE_CASE)
+  private val outlookDividerRegex = Regex("^-{2,}\\s*(Original Message|Forwarded message|Thư gốc|Thư được chuyển tiếp)\\s*-{2,}\\s*$", RegexOption.IGNORE_CASE)
+  private val fromHeaderRegex = Regex("^(From|Từ):\\s+.+@.+", RegexOption.IGNORE_CASE)
+  private val sentHeaderRegex = Regex("^(Sent|Date|Gửi|Ngày):\\s+.+", RegexOption.IGNORE_CASE)
 
   fun toCleanPlainText(rawHtmlOrText: String, maxChars: Int = 6_000): String {
     if (rawHtmlOrText.isBlank()) return ""
@@ -50,6 +56,95 @@ object EmailTextSanitizer {
       "\n\n",
     ).trim()
     return if (compacted.length > maxChars) compacted.take(maxChars) + "\n…[đã rút gọn]" else compacted
+  }
+
+  /**
+   * Removes trailing quoted reply chains ("On ... wrote:", "Vào ... đã viết:", "-----Original Message-----",
+   * or trailing `>` blocks) when substantial primary text precedes them.
+   */
+  fun stripQuotedReplies(rawText: String): String {
+    val normalized = rawText.replace("\r\n", "\n").trim()
+    if (normalized.isEmpty()) return ""
+    val lines = normalized.lines()
+    var cutIndex = -1
+
+    for (i in lines.indices) {
+      val trimmed = lines[i].trim()
+      val isQuoteMarker =
+        enWroteRegex.matches(trimmed) ||
+          viWroteRegex.matches(trimmed) ||
+          outlookDividerRegex.matches(trimmed) ||
+          (trimmed.startsWith("On ", ignoreCase = true) &&
+            i + 1 < lines.size &&
+            lines[i + 1].trim().endsWith("wrote:", ignoreCase = true)) ||
+          (fromHeaderRegex.matches(trimmed) &&
+            i + 1 < lines.size &&
+            sentHeaderRegex.matches(lines[i + 1].trim()))
+      if (isQuoteMarker) {
+        cutIndex = i
+        break
+      }
+    }
+
+    if (cutIndex == -1) {
+      var trailingQuoteStart = lines.size
+      while (trailingQuoteStart > 0) {
+        val line = lines[trailingQuoteStart - 1].trim()
+        if (line.isEmpty() || line.startsWith(">")) {
+          trailingQuoteStart--
+        } else {
+          break
+        }
+      }
+      val quotedCount = (trailingQuoteStart until lines.size).count { lines[it].trim().startsWith(">") }
+      if (quotedCount >= 2 && trailingQuoteStart > 0) {
+        cutIndex = trailingQuoteStart
+      }
+    }
+
+    if (cutIndex <= 0) return normalized
+    val primary = lines.take(cutIndex).joinToString("\n").trimEnd()
+    val nonSpaceLen = primary.count { !it.isWhitespace() }
+    if (nonSpaceLen < 20) return normalized
+    return "$primary\n[...đã lược phần trích dẫn lặp]"
+  }
+}
+
+/**
+ * Escapes injected untrusted boundary tags inside external email/web content and wraps payloads in
+ * per-call randomized XML-like boundary tags so untrusted text cannot close the delimiter.
+ */
+object UntrustedTagWrapper {
+  private val random = SecureRandom()
+  private val spoofedTagRegex = Regex("(?i)<(/?\\s*untrusted_(?:email_list|email|web)(?:_[0-9a-zA-Z]+)?\\b)")
+
+  fun sanitize(content: String): String =
+    spoofedTagRegex.replace(content) { m -> "&lt;${m.groupValues[1]}" }
+
+  fun nextNonce(): String {
+    val bytes = ByteArray(4)
+    random.nextBytes(bytes)
+    return bytes.joinToString("") { "%02x".format(it) }
+  }
+
+  fun wrap(
+    tagBase: String,
+    content: String,
+    attributes: Map<String, String> = emptyMap(),
+    nonce: String = nextNonce(),
+  ): String {
+    val tag = "${tagBase}_$nonce"
+    val attrStr = if (attributes.isEmpty()) {
+      ""
+    } else {
+      attributes.entries.joinToString("") { (k, v) ->
+        val safeVal = v.replace("\r", " ").replace("\n", " ")
+          .replace("\"", "'").replace("<", "&lt;").replace(">", "&gt;")
+        " $k=\"$safeVal\""
+      }
+    }
+    val safeBody = sanitize(content)
+    return "<$tag$attrStr>\n$safeBody\n</$tag>"
   }
 }
 

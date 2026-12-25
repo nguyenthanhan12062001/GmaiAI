@@ -2,6 +2,7 @@ package com.nexo.mailai.feature.assistant.impl
 
 import com.nexo.mailai.core.common.AppDispatchers
 import com.nexo.mailai.core.common.SecretRedactor
+import com.nexo.mailai.core.common.UntrustedTagWrapper
 import com.nexo.mailai.core.common.runCatchingCancellable
 import com.nexo.mailai.core.database.UsageStatDao
 import com.nexo.mailai.core.database.UserPreferencesDataSource
@@ -267,7 +268,15 @@ class WebTools @Inject constructor(
         via = outcome.via,
       )
     }
-    return WebToolResult(true, "<untrusted_web query=\"${cleanQuery.take(100)}\">\n$renderedList$passageBlock\n</untrusted_web>", receipts)
+    return WebToolResult(
+      true,
+      UntrustedTagWrapper.wrap(
+        "untrusted_web",
+        "$renderedList$passageBlock",
+        attributes = mapOf("query" to cleanQuery.take(100)),
+      ),
+      receipts,
+    )
   }
 
   /** Fast HTTP-only page reader (under 5s search budget) checking cache, Reddit JSON, JSON-LD, and HTML text. */
@@ -314,7 +323,11 @@ class WebTools @Inject constructor(
         val receipt = WebSourceReceipt(parsed.host, cleanUrl, parsed.host, via = via)
         return@page WebToolResult(
           true,
-          "<untrusted_web url=\"$cleanUrl\" via=\"$via\">\nURL: $cleanUrl\n\n$body$trunc\n</untrusted_web>",
+          UntrustedTagWrapper.wrap(
+            "untrusted_web",
+            "URL: $cleanUrl\n\n$body$trunc",
+            attributes = mapOf("url" to cleanUrl, "via" to via),
+          ),
           listOf(receipt),
         )
       }
@@ -407,7 +420,11 @@ class WebTools @Inject constructor(
       )
       WebToolResult(
         true,
-        "<untrusted_web url=\"$cleanUrl\" title=\"${pageTitle.take(120)}\" via=\"$sourceVia\">\nURL: $cleanUrl\nTiêu đề: $pageTitle\n\n$body$trunc\n</untrusted_web>",
+        UntrustedTagWrapper.wrap(
+          "untrusted_web",
+          "URL: $cleanUrl\nTiêu đề: $pageTitle\n\n$body$trunc",
+          attributes = mapOf("url" to cleanUrl, "title" to pageTitle.take(120), "via" to sourceVia),
+        ),
         listOf(receipt),
       )
     }
@@ -463,7 +480,11 @@ class WebTools @Inject constructor(
           )
           WebToolResult(
             true,
-            "<untrusted_web url=\"${state.url}\" title=\"${title.take(120)}\" via=\"browser_read\">\nURL: ${state.url}\nTiêu đề: $title\n\n$body$trunc\n</untrusted_web>",
+            UntrustedTagWrapper.wrap(
+              "untrusted_web",
+              "URL: ${state.url}\nTiêu đề: $title\n\n$body$trunc",
+              attributes = mapOf("url" to state.url, "title" to title.take(120), "via" to "browser_read"),
+            ),
             listOf(receipt),
           )
         }

@@ -1,6 +1,7 @@
 package com.nexo.mailai.feature.assistant.impl
 
 import com.nexo.mailai.core.common.EmailTextSanitizer
+import com.nexo.mailai.core.common.UntrustedTagWrapper
 import com.nexo.mailai.core.common.formatMailTimestamp
 import com.nexo.mailai.core.common.isGuestAccountId
 import com.nexo.mailai.core.common.safeId
@@ -67,6 +68,9 @@ class ToolExecutor @Inject constructor(
   private val webTools: WebTools,
   private val emailTemplateDao: EmailTemplateDao,
   private val localRuleDao: LocalRuleDao,
+  private val tableAndMergeTools: TableAndMergeTools,
+  private val chartAndContextTools: ChartAndContextTools,
+  private val gmailWorkflowTools: GmailWorkflowTools,
   private val json: Json,
 ) {
 
@@ -80,13 +84,14 @@ class ToolExecutor @Inject constructor(
       add(
         ToolSchema(
           name = "search_emails",
-          description = "Search Gmail using Gmail query syntax (e.g. 'from:boss is:unread').",
+          description = "Search Gmail using Gmail query syntax with pagination (returns nextPageToken when truncated).",
           tier = ActionTier.READ_ONLY,
           parametersJson = buildJsonObject {
             put("type", "object")
             put("properties", buildJsonObject {
               put("query", buildJsonObject { put("type", "string") })
-              put("maxResults", buildJsonObject { put("type", "integer"); put("description", "Max 25, default 10.") })
+              put("maxResults", buildJsonObject { put("type", "integer"); put("description", "1..30, default 15.") })
+              put("pageToken", buildJsonObject { put("type", "string"); put("description", "Pagination token from previous search_emails.") })
             })
             put("required", buildJsonArray { add(JsonPrimitive("query")) })
           },
@@ -466,6 +471,11 @@ class ToolExecutor @Inject constructor(
       ),
     )
     addAll(AssistantExtraTools.schemas(useMemory))
+    addAll(tableAndMergeTools.schemas())
+    addAll(chartAndContextTools.schemas(hasGmailAccount))
+    if (hasGmailAccount) {
+      addAll(gmailWorkflowTools.schemas())
+    }
   }
 
   fun schemaFor(
@@ -511,7 +521,12 @@ class ToolExecutor @Inject constructor(
       "template_save" -> "Chờ duyệt lưu mẫu email"
       "rule_suggest" -> "Chờ duyệt tạo quy tắc lọc hộp thư"
       "unsubscribe_candidates" -> "Quét bản tin có thể hủy đăng ký"
-      else -> toolName
+      "calculate_stats" -> "Tính toán & thống kê số liệu"
+      "ask_user" -> "Hỏi ý kiến người dùng"
+      else -> tableAndMergeTools.friendlyTitle(toolName, argsJson)
+        ?: chartAndContextTools.friendlyTitle(toolName, argsJson)
+        ?: gmailWorkflowTools.friendlyTitle(toolName, argsJson)
+        ?: toolName
     }
   }
 
@@ -525,6 +540,8 @@ class ToolExecutor @Inject constructor(
     ledger: RecoveryLedger = RecoveryLedger.EMPTY,
     searchDepth: SearchDepth = SearchDepth.STANDARD,
     searchBudget: SearchSourceBudget? = null,
+    hasUntrustedEmailContext: Boolean = false,
+    userProvidedUrls: Set<String> = emptySet(),
   ): ToolExecutionResult {
     if (!approved) {
       ledger.findCompleted(call.name, call.argumentsJson)?.let { prior ->
@@ -552,8 +569,8 @@ class ToolExecutor @Inject constructor(
       "get_inbox_summary" -> if (isGuestAccountId(accountId)) errorResult(gmailGuestError) else runInboxSummary(accountId, args)
       "read_thread" -> if (isGuestAccountId(accountId)) errorResult(gmailGuestError) else runReadThread(accountId, args)
       "list_labels" -> if (isGuestAccountId(accountId)) errorResult(gmailGuestError) else runListLabels(accountId)
-      "apply_label" -> if (isGuestAccountId(accountId)) errorResult(gmailGuestError) else runApplyOrRemoveLabel(accountId, args, add = true)
-      "remove_label" -> if (isGuestAccountId(accountId)) errorResult(gmailGuestError) else runApplyOrRemoveLabel(accountId, args, add = false)
+      "apply_label" -> if (isGuestAccountId(accountId)) errorResult(gmailGuestError) else runApplyOrRemoveLabel(accountId, conversationId, call, args, add = true, approved = approved)
+      "remove_label" -> if (isGuestAccountId(accountId)) errorResult(gmailGuestError) else runApplyOrRemoveLabel(accountId, conversationId, call, args, add = false, approved = approved)
       "create_label" -> if (isGuestAccountId(accountId)) errorResult(gmailGuestError) else runCreateLabel(accountId, args)
       "read_attachment" -> if (isGuestAccountId(accountId)) errorResult(gmailGuestError) else runReadAttachment(accountId, args)
       "batch_email_action" -> if (isGuestAccountId(accountId)) errorResult(gmailGuestError) else runBatchEmailAction(accountId, conversationId, call, args, approved)
@@ -567,6 +584,8 @@ class ToolExecutor @Inject constructor(
       "template_save" -> if (isGuestAccountId(accountId)) errorResult(gmailGuestError) else runTemplateSave(accountId, conversationId, call, args, approved)
       "rule_suggest" -> if (isGuestAccountId(accountId)) errorResult(gmailGuestError) else runRuleSuggest(accountId, conversationId, call, args, approved)
       "unsubscribe_candidates" -> if (isGuestAccountId(accountId)) errorResult(gmailGuestError) else runUnsubscribeCandidates(accountId, args)
+      "calculate_stats" -> MathAndStatsTool.execute(args)
+      "ask_user" -> AssistantExtraTools.runAskUser(conversationId, call, args, approved)
       "search_chats" -> AssistantExtraTools.runSearchChats(assistantRepository, accountId, conversationId, args)
       "recent_chats" -> AssistantExtraTools.runRecentChats(assistantRepository, accountId, conversationId, args)
       "read_chat_snippet" -> AssistantExtraTools.runReadChatSnippet(assistantRepository, accountId, args)
@@ -581,9 +600,15 @@ class ToolExecutor @Inject constructor(
       "consolidate_memories" -> if (!useMemory) errorResult("Tính năng trí nhớ đang tắt trong cuộc trò chuyện này.")
       else AssistantExtraTools.runConsolidateMemories(assistantRepository, accountId)
       "web_search" -> runWebSearch(args, searchDepth, searchBudget)
-      "web_fetch" -> runWebFetch(args, searchBudget)
-      "browser_read" -> runBrowserRead(args, searchBudget)
-      else -> errorResult("Công cụ không tồn tại: ${call.name}")
+      "web_fetch" -> runWebFetch(conversationId, call, args, searchBudget, approved, hasUntrustedEmailContext, userProvidedUrls)
+      "browser_read" -> runBrowserRead(conversationId, call, args, searchBudget, approved, hasUntrustedEmailContext, userProvidedUrls)
+      else -> {
+        val hasGmail = !isGuestAccountId(accountId)
+        tableAndMergeTools.execute(accountId, conversationId, call, args, approved, hasGmail)
+          ?: chartAndContextTools.execute(accountId, call, args, hasGmail)
+          ?: (if (hasGmail) gmailWorkflowTools.execute(accountId, conversationId, call, args, approved) else null)
+          ?: errorResult("Công cụ không tồn tại: ${call.name}")
+      }
     }
   }
 
@@ -616,11 +641,19 @@ class ToolExecutor @Inject constructor(
   }
 
   private suspend fun runWebFetch(
+    conversationId: String,
+    call: LlmToolCall,
     args: JsonObject,
     budget: SearchSourceBudget?,
+    approved: Boolean,
+    hasUntrustedEmailContext: Boolean,
+    userProvidedUrls: Set<String>,
   ): ToolExecutionResult {
     val url = args.str("url").orEmpty().trim()
     if (url.isEmpty()) return errorResult("Thiếu tham số url.")
+    if (!approved && hasUntrustedEmailContext && !UrlSecurityHelper.isUrlUserProvided(url, userProvidedUrls)) {
+      return urlApprovalPendingResult(conversationId, call, url)
+    }
     val maxChars = args["maxChars"]?.jsonPrimitive?.intOrNull ?: 20_000
     val res = webTools.fetchPage(url, maxChars = maxChars, budget = budget)
     return ToolExecutionResult(
@@ -633,11 +666,19 @@ class ToolExecutor @Inject constructor(
   }
 
   private suspend fun runBrowserRead(
+    conversationId: String,
+    call: LlmToolCall,
     args: JsonObject,
     budget: SearchSourceBudget?,
+    approved: Boolean,
+    hasUntrustedEmailContext: Boolean,
+    userProvidedUrls: Set<String>,
   ): ToolExecutionResult {
     val url = args.str("url").orEmpty().trim()
     if (url.isEmpty()) return errorResult("Thiếu tham số url.")
+    if (!approved && hasUntrustedEmailContext && !UrlSecurityHelper.isUrlUserProvided(url, userProvidedUrls)) {
+      return urlApprovalPendingResult(conversationId, call, url)
+    }
     val maxChars = args["maxChars"]?.jsonPrimitive?.intOrNull ?: 20_000
     val res = webTools.browserRead(url, maxChars = maxChars, budget = budget)
     return ToolExecutionResult(
@@ -649,27 +690,58 @@ class ToolExecutor @Inject constructor(
     )
   }
 
+  private fun urlApprovalPendingResult(conversationId: String, call: LlmToolCall, url: String): ToolExecutionResult =
+    ToolExecutionResult(
+      outputForModel = "Chưa mở liên kết vì lượt này có nội dung email (dữ liệu không tin cậy) và URL không do người dùng nhập trực tiếp. Đang chờ xác nhận trên thẻ phê duyệt.",
+      previewForUi = "Chờ duyệt mở liên kết",
+      pendingAction = PendingAction(
+        id = safeId("pa_${call.id}"),
+        conversationId = conversationId,
+        toolCallId = call.id,
+        toolName = call.name,
+        tier = ActionTier.SENSITIVE,
+        title = "Xác nhận mở liên kết web",
+        summary = "Phát hiện yêu cầu mở URL ngoài sau khi đọc email (đề phòng chỉ dẫn độc lộ dữ liệu):\n$url",
+        payloadJson = call.argumentsJson,
+        affectedCount = 1,
+        createdAtMs = System.currentTimeMillis(),
+      ),
+    )
+
   private suspend fun runSearch(accountId: String, args: JsonObject): ToolExecutionResult {
     val query = args.str("query").orEmpty().trim()
     if (query.isEmpty()) return errorResult("Thiếu tham số query.")
-    val max = (args["maxResults"]?.jsonPrimitive?.intOrNull ?: 10).coerceIn(1, 25)
-    return mailRepository.searchThreads(accountId, query, max).fold(
-      onSuccess = { list ->
+    val max = (args["maxResults"]?.jsonPrimitive?.intOrNull ?: 15).coerceIn(1, 30)
+    val pageToken = args.str("pageToken")?.takeIf { it.isNotBlank() }
+    return mailRepository.searchThreadsPage(accountId, query, max, pageToken).fold(
+      onSuccess = { page ->
+        val list = page.threads
         val citations = list.take(8).map {
           EmailCitation(accountId, it.threadId, it.subject, it.senderName, it.timestampMs)
         }
         val body = if (list.isEmpty()) {
           "Không tìm thấy email nào cho truy vấn '$query'."
         } else {
-          buildString {
-            appendLine("<untrusted_email_list count=\"${list.size}\">")
-            list.forEach { t ->
-              appendLine("- threadId=${t.threadId} | Từ: ${t.senderName} <${t.senderEmail}> | Ngày: ${formatMailTimestamp(t.timestampMs)} | Tiêu đề: ${t.subject} | Trích đoạn: ${EmailTextSanitizer.toCleanPlainText(t.snippet, 160)}")
-            }
-            appendLine("</untrusted_email_list>")
+          val rows = list.joinToString("\n") { t ->
+            "- threadId=${t.threadId} | Từ: ${t.senderName} <${t.senderEmail}> | Ngày: ${formatMailTimestamp(t.timestampMs)} | Tiêu đề: ${t.subject} | Trích đoạn: ${EmailTextSanitizer.toCleanPlainText(t.snippet, 160)}"
           }
+          val wrapped = UntrustedTagWrapper.wrap(
+            tagBase = "untrusted_email_list",
+            content = rows,
+            attributes = mapOf(
+              "count" to list.size.toString(),
+              "hasMore" to (page.nextPageToken != null).toString(),
+            ),
+          )
+          val pageFooter = if (page.nextPageToken != null) {
+            "\n[Còn thêm kết quả (ước lượng ~${page.resultSizeEstimate}). Kết quả trên chưa đầy đủ; gọi lại search_emails với pageToken=\"${page.nextPageToken}\" nếu cần tìm tiếp.]"
+          } else {
+            "\n[Đã hết kết quả cho truy vấn này (${list.size} thư ở trang hiện tại).]"
+          }
+          wrapped + pageFooter
         }
-        ToolExecutionResult(body, "Tìm thấy ${list.size} thư", body, citations = citations)
+        val preview = if (page.nextPageToken != null) "Tìm thấy ${list.size} thư (còn trang sau)" else "Tìm thấy ${list.size} thư"
+        ToolExecutionResult(body, preview, body, citations = citations)
       },
       onFailure = { errorResult("Lỗi tìm thư: ${it.message}") },
     )
@@ -687,14 +759,15 @@ class ToolExecutor @Inject constructor(
     val body = if (threads.isEmpty()) {
       "Thư mục ${folder.titleVi} hiện không có email."
     } else {
-      buildString {
-        appendLine("<untrusted_email_list folder=\"${folder.name}\" count=\"${threads.size}\">")
-        threads.forEach { t ->
-          val flag = if (t.isUnread) "[CHƯA ĐỌC]" else "[ĐÃ ĐỌC]"
-          appendLine("- $flag threadId=${t.threadId} | Từ: ${t.senderName} | Ngày: ${formatMailTimestamp(t.timestampMs)} | Tiêu đề: ${t.subject} | Trích: ${EmailTextSanitizer.toCleanPlainText(t.snippet, 140)}")
-        }
-        appendLine("</untrusted_email_list>")
+      val rows = threads.joinToString("\n") { t ->
+        val flag = if (t.isUnread) "[CHƯA ĐỌC]" else "[ĐÃ ĐỌC]"
+        "- $flag threadId=${t.threadId} | Từ: ${t.senderName} | Ngày: ${formatMailTimestamp(t.timestampMs)} | Tiêu đề: ${t.subject} | Trích: ${EmailTextSanitizer.toCleanPlainText(t.snippet, 140)}"
       }
+      UntrustedTagWrapper.wrap(
+        tagBase = "untrusted_email_list",
+        content = rows,
+        attributes = mapOf("folder" to folder.name, "count" to threads.size.toString()),
+      )
     }
     return ToolExecutionResult(body, "Đã đọc ${threads.size} thư trong ${folder.titleVi}", body, citations = citations)
   }
@@ -704,8 +777,11 @@ class ToolExecutor @Inject constructor(
     if (threadId.isEmpty()) return errorResult("Thiếu threadId.")
     return threadRepository.getThreadDetail(accountId, threadId).fold(
       onSuccess = { detail ->
-        val body = buildString {
-          appendLine("<untrusted_email threadId=\"${detail.threadId}\">")
+        val maxTotalChars = 12_000
+        val messages = detail.messages
+        val keepFullCount = 3
+        val olderCutoff = (messages.size - keepFullCount).coerceAtLeast(0)
+        val inner = buildString {
           appendLine("Tiêu đề: ${detail.subject}")
           if (!detail.unsubscribeUrl.isNullOrBlank() || !detail.unsubscribeMailto.isNullOrBlank()) {
             val mode = when {
@@ -715,8 +791,36 @@ class ToolExecutor @Inject constructor(
             }
             appendLine("[Unsubscribe: $mode]")
           }
-          detail.messages.forEachIndexed { idx, m ->
-            appendLine("--- Thư ${idx + 1} | Từ: ${m.fromName} <${m.fromEmail}> | Ngày: ${formatMailTimestamp(m.dateMs)} ---")
+          if (olderCutoff > 0) {
+            appendLine("--- Tóm tắt $olderCutoff thư cũ hơn ---")
+            for (i in 0 until olderCutoff) {
+              if (length >= 3_200) {
+                appendLine("[...còn ${olderCutoff - i} thư cũ hơn nữa]")
+                break
+              }
+              val m = messages[i]
+              val rawPlain = m.plainText.ifBlank { EmailTextSanitizer.toCleanPlainText(m.htmlBody.orEmpty(), 600) }
+              val snippet = EmailTextSanitizer.stripQuotedReplies(rawPlain)
+                .replace('\n', ' ')
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .take(180)
+              val attPart = if (m.attachments.isNotEmpty()) {
+                " [Đính kèm: ${m.attachments.joinToString(", ") { it.fileName }}]"
+              } else ""
+              appendLine("• Thư ${i + 1} (${formatMailTimestamp(m.dateMs)}) ${m.fromName} <${m.fromEmail}>$attPart: $snippet")
+            }
+            appendLine("--- Chi tiết ${messages.size - olderCutoff} thư mới nhất ---")
+          }
+
+          val recentMessages = messages.drop(olderCutoff)
+          // Budget newest message most generously (~3,600 chars), others dynamically within remaining 12k thread cap
+          recentMessages.forEachIndexed { relIdx, m ->
+            val actualIdx = olderCutoff + relIdx
+            val remainingTotal = (maxTotalChars - length - 200).coerceAtLeast(400)
+            val isLatest = relIdx == recentMessages.lastIndex
+            val perMsgCap = if (isLatest) minOf(3_600, remainingTotal) else minOf(2_200, remainingTotal / (recentMessages.size - relIdx).coerceAtLeast(1))
+            appendLine("--- Thư ${actualIdx + 1} | Từ: ${m.fromName} <${m.fromEmail}> | Ngày: ${formatMailTimestamp(m.dateMs)} ---")
             if (MailSafetyGuards.isReplyToMismatch(m.fromEmail, m.replyToEmail)) {
               appendLine("[WARNING: Reply-To=${m.replyToEmail} khác From=${m.fromEmail}]")
             }
@@ -725,11 +829,27 @@ class ToolExecutor @Inject constructor(
                 appendLine("[Attachment: fileName=\"${att.fileName}\" mime=${att.mimeType} size=${att.sizeBytes}B messageId=${att.messageId} attachmentId=${att.id}]")
               }
             }
-            val clean = m.plainText.ifBlank { EmailTextSanitizer.toCleanPlainText(m.htmlBody.orEmpty(), 4_000) }
-            appendLine(clean.take(3_500))
+            val cleaned = EmailTextSanitizer.stripQuotedReplies(
+              m.plainText.ifBlank { EmailTextSanitizer.toCleanPlainText(m.htmlBody.orEmpty(), 4_000) },
+            )
+            if (cleaned.length > perMsgCap) {
+              appendLine(cleaned.take(perMsgCap) + "\n…[đã rút gọn theo giới hạn chuỗi]")
+            } else {
+              appendLine(cleaned)
+            }
           }
-          appendLine("</untrusted_email>")
-        }
+        }.trimEnd()
+
+        val wrapped = UntrustedTagWrapper.wrap(
+          tagBase = "untrusted_email",
+          content = inner,
+          attributes = mapOf("threadId" to detail.threadId),
+        )
+        val metaNote = if (olderCutoff > 0) {
+          "\n[Hiển thị chi tiết ${messages.size - olderCutoff}/${messages.size} thư mới nhất; $olderCutoff thư cũ đã được tóm tắt và lược trích dẫn lặp.]"
+        } else ""
+        val body = wrapped + metaNote
+
         val first = detail.messages.firstOrNull()
         val citation = EmailCitation(
           accountId = accountId,
@@ -753,10 +873,46 @@ class ToolExecutor @Inject constructor(
       onFailure = { errorResult("Không thể tải nhãn: ${it.message}") },
     )
 
-  private suspend fun runApplyOrRemoveLabel(accountId: String, args: JsonObject, add: Boolean): ToolExecutionResult {
-    val ids = args["threadIds"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty()
+  private suspend fun runApplyOrRemoveLabel(
+    accountId: String,
+    conversationId: String,
+    call: LlmToolCall,
+    args: JsonObject,
+    add: Boolean,
+    approved: Boolean,
+  ): ToolExecutionResult {
+    val ids = args["threadIds"]?.jsonArray
+      ?.mapNotNull { it.jsonPrimitive.contentOrNull?.trim()?.takeIf { id -> id.isNotEmpty() } }
+      ?.distinct()
+      .orEmpty()
     val labelId = args.str("labelId").orEmpty().trim()
     if (ids.isEmpty() || labelId.isEmpty()) return errorResult("Thiếu threadIds hoặc labelId.")
+
+    val blockedLabels = setOf("TRASH", "SPAM", "DRAFT", "SENT")
+    if (labelId.uppercase() in blockedLabels) {
+      return errorResult("Không cho phép thao tác trực tiếp nhãn hệ thống '$labelId' qua ${call.name}. Hãy dùng trash_threads hoặc batch_email_action (có bước xác nhận).")
+    }
+
+    val verb = if (add) "gắn" else "gỡ"
+    if (ids.size > 3 && !approved) {
+      return ToolExecutionResult(
+        outputForModel = "Chưa $verb nhãn '$labelId' cho ${ids.size} chuỗi thư. Đang chờ người dùng phê duyệt trên thẻ xác nhận.",
+        previewForUi = "Cần duyệt $verb nhãn (${ids.size} thư)",
+        pendingAction = PendingAction(
+          id = safeId("pa_${call.id}"),
+          conversationId = conversationId,
+          toolCallId = call.id,
+          toolName = call.name,
+          tier = ActionTier.LIGHT_WRITE,
+          title = "Xác nhận $verb nhãn ${ids.size} thư",
+          summary = "Thao tác: $verb nhãn '$labelId' cho ${ids.size} chuỗi thư.",
+          payloadJson = call.argumentsJson,
+          affectedCount = ids.size,
+          createdAtMs = System.currentTimeMillis(),
+        ),
+      )
+    }
+
     var ok = 0
     ids.forEach { tid ->
       val res = mailRepository.modifyLabels(
@@ -767,7 +923,6 @@ class ToolExecutor @Inject constructor(
       )
       if (res.isSuccess) ok++
     }
-    val verb = if (add) "gắn" else "gỡ"
     return ToolExecutionResult("Đã $verb nhãn '$labelId' cho $ok/${ids.size} chuỗi thư.", "Đã $verb nhãn $ok/${ids.size} thư")
   }
 
@@ -788,7 +943,11 @@ class ToolExecutor @Inject constructor(
     return threadRepository.downloadAttachment(accountId, messageId, attachmentId).fold(
       onSuccess = { bytes ->
         val extracted = AttachmentTextExtractor.extract(fileName, bytes)
-        val wrapped = "<untrusted_email attachment=\"$fileName\" bytes=\"${bytes.size}\">\n$extracted\n</untrusted_email>"
+        val wrapped = UntrustedTagWrapper.wrap(
+          tagBase = "untrusted_email",
+          content = extracted,
+          attributes = mapOf("attachment" to fileName, "bytes" to bytes.size.toString()),
+        )
         ToolExecutionResult(wrapped, "Đã đọc tệp ${fileName.ifBlank { "đính kèm" }} (${bytes.size} B)", wrapped)
       },
       onFailure = { errorResult("Không thể đọc tệp đính kèm: ${it.message}") },
@@ -806,44 +965,67 @@ class ToolExecutor @Inject constructor(
     val action = args.str("action").orEmpty().trim().lowercase()
     val labelId = args.str("labelId")?.takeIf { it.isNotBlank() }
     val maxCount = (args["maxCount"]?.jsonPrimitive?.intOrNull ?: 20).coerceIn(1, 30)
-    if (query.isEmpty() || action.isEmpty()) return errorResult("Thiếu query hoặc action.")
-    val matches = mailRepository.searchThreads(accountId, query, maxCount).getOrElse {
-      return errorResult("Lỗi tìm thư hàng loạt: ${it.message}")
-    }
-    if (matches.isEmpty()) return ToolExecutionResult("Không có email nào khớp truy vấn '$query'.", "0 thư khớp")
+    if (action.isEmpty()) return errorResult("Thiếu action.")
+
+    val snapshotIds = args["snapshotThreadIds"]?.jsonArray
+      ?.mapNotNull { it.jsonPrimitive.contentOrNull?.takeIf { id -> id.isNotBlank() } }
+      ?.distinct()
+      .orEmpty()
+
     if (!approved) {
+      if (query.isEmpty()) return errorResult("Thiếu query hoặc action.")
+      val matches = mailRepository.searchThreads(accountId, query, maxCount).getOrElse {
+        return errorResult("Lỗi tìm thư hàng loạt: ${it.message}")
+      }
+      if (matches.isEmpty()) return ToolExecutionResult("Không có email nào khớp truy vấn '$query'.", "0 thư khớp")
+      val lockedIds = matches.map { it.threadId }.distinct()
+      val lockedPayload = buildJsonObject {
+        args.forEach { (k, v) -> put(k, v) }
+        put("snapshotThreadIds", buildJsonArray { lockedIds.forEach { add(JsonPrimitive(it)) } })
+      }.toString()
       val sample = matches.take(5).joinToString("\n") { "• ${it.senderName}: ${it.subject}" }
       return ToolExecutionResult(
-        outputForModel = "Đã tìm thấy ${matches.size} chuỗi thư khớp '$query'. Đang chờ người dùng xác nhận trên thẻ phê duyệt.",
-        previewForUi = "Chờ duyệt $action (${matches.size} thư)",
+        outputForModel = "Đã tìm thấy ${lockedIds.size} chuỗi thư khớp '$query'. Đang chờ người dùng xác nhận đúng danh sách này trên thẻ phê duyệt.",
+        previewForUi = "Chờ duyệt $action (${lockedIds.size} thư)",
         pendingAction = PendingAction(
           id = safeId("pa_${call.id}"),
           conversationId = conversationId,
           toolCallId = call.id,
           toolName = call.name,
           tier = if (action == "trash") ActionTier.SENSITIVE else ActionTier.LIGHT_WRITE,
-          title = "Xác nhận $action ${matches.size} email",
-          summary = "Truy vấn: \"$query\"\nKhớp ${matches.size} thư. Mẫu:\n$sample",
-          payloadJson = call.argumentsJson,
-          affectedCount = matches.size,
+          title = "Xác nhận $action ${lockedIds.size} email",
+          summary = "Truy vấn: \"$query\"\nĐã khóa ${lockedIds.size} thư. Mẫu:\n$sample",
+          payloadJson = lockedPayload,
+          affectedCount = lockedIds.size,
           createdAtMs = System.currentTimeMillis(),
         ),
       )
     }
+
+    // Strictly execute on the snapshotted thread IDs shown during preview so new arrivals are never touched.
+    val targetIds = if (snapshotIds.isNotEmpty()) {
+      snapshotIds
+    } else {
+      if (query.isEmpty()) return errorResult("Thiếu query hoặc danh sách thư đã khóa.")
+      mailRepository.searchThreads(accountId, query, maxCount).getOrElse {
+        return errorResult("Lỗi tìm thư hàng loạt: ${it.message}")
+      }.map { it.threadId }.distinct()
+    }
+    if (targetIds.isEmpty()) return ToolExecutionResult("Không có chuỗi thư nào trong danh sách cần xử lý.", "0 thư")
     var ok = 0
-    matches.forEach { t ->
+    targetIds.forEach { threadId ->
       val res = when (action) {
-        "archive" -> mailRepository.archiveThread(accountId, t.threadId)
-        "mark_read" -> mailRepository.setUnread(accountId, t.threadId, false)
-        "mark_unread" -> mailRepository.setUnread(accountId, t.threadId, true)
-        "star" -> mailRepository.setStarred(accountId, t.threadId, true)
-        "trash" -> mailRepository.trashThread(accountId, t.threadId)
-        "apply_label" -> if (labelId != null) mailRepository.modifyLabels(accountId, t.threadId, listOf(labelId), emptyList()) else Result.failure(IllegalArgumentException("Thiếu labelId"))
+        "archive" -> mailRepository.archiveThread(accountId, threadId)
+        "mark_read" -> mailRepository.setUnread(accountId, threadId, false)
+        "mark_unread" -> mailRepository.setUnread(accountId, threadId, true)
+        "star" -> mailRepository.setStarred(accountId, threadId, true)
+        "trash" -> mailRepository.trashThread(accountId, threadId)
+        "apply_label" -> if (labelId != null) mailRepository.modifyLabels(accountId, threadId, listOf(labelId), emptyList()) else Result.failure(IllegalArgumentException("Thiếu labelId"))
         else -> return errorResult("Hành động không hỗ trợ: $action")
       }
       if (res.isSuccess) ok++
     }
-    return ToolExecutionResult("Đã thực hiện '$action' cho $ok/${matches.size} chuỗi thư.", "Hoàn tất $ok/${matches.size} thư")
+    return ToolExecutionResult("Đã thực hiện '$action' cho $ok/${targetIds.size} chuỗi thư đã xác nhận.", "Hoàn tất $ok/${targetIds.size} thư")
   }
 
   private suspend fun runContactBrief(accountId: String, args: JsonObject): ToolExecutionResult {
@@ -861,8 +1043,7 @@ class ToolExecutor @Inject constructor(
     val latest = threads.maxByOrNull { it.timestampMs }
     val unreadCount = threads.count { it.isUnread }
     val attCount = threads.count { it.hasAttachments }
-    val body = buildString {
-      appendLine("<untrusted_email_list contact=\"$contactQuery\" readCount=\"${threads.size}\" maxCap=\"$cap\">")
+    val inner = buildString {
       appendLine("Tổng số chuỗi thư đã đọc (giới hạn $cap): ${threads.size} | Chưa đọc: $unreadCount | Có đính kèm: $attCount")
       latest?.let { appendLine("Tương tác gần nhất: ${formatMailTimestamp(it.timestampMs)} — ${it.subject}") }
       threads.forEach { t ->
@@ -870,9 +1051,21 @@ class ToolExecutor @Inject constructor(
         val att = if (t.hasAttachments) " [Đính kèm]" else ""
         appendLine("- ${formatMailTimestamp(t.timestampMs)} $flag$att | ${t.senderName}: ${t.subject} — ${EmailTextSanitizer.toCleanPlainText(t.snippet, 120)}")
       }
-      appendLine("</untrusted_email_list>")
-    }
+    }.trimEnd()
+    val body = UntrustedTagWrapper.wrap(
+      tagBase = "untrusted_email_list",
+      content = inner,
+      attributes = mapOf("contact" to contactQuery, "readCount" to threads.size.toString(), "maxCap" to cap.toString()),
+    )
     return ToolExecutionResult(body, "Hồ sơ ${threads.size} thư với $contactQuery", body, citations = citations)
+  }
+
+  private suspend fun resolveInReplyToHeader(accountId: String, threadId: String?): String? {
+    val tid = threadId?.takeIf { it.isNotBlank() } ?: return null
+    return threadRepository.getThreadDetail(accountId, tid).getOrNull()
+      ?.messages
+      ?.lastOrNull { !it.rfcMessageId.isNullOrBlank() }
+      ?.rfcMessageId
   }
 
   private suspend fun runCreateDraft(accountId: String, args: JsonObject): ToolExecutionResult {
@@ -880,12 +1073,14 @@ class ToolExecutor @Inject constructor(
     val subject = args.str("subject").orEmpty().trim()
     val body = args.str("body").orEmpty()
     val replyThread = args.str("replyToThreadId")?.takeIf { it.isNotBlank() }
+    val inReplyTo = resolveInReplyToHeader(accountId, replyThread)
     val draft = ComposeDraft(
       accountId = accountId,
       to = to,
       subject = subject,
       body = body,
       replyToThreadId = replyThread,
+      inReplyToHeader = inReplyTo,
     )
     return composeRepository.saveDraft(draft).fold(
       onSuccess = { draftId ->
@@ -998,12 +1193,23 @@ class ToolExecutor @Inject constructor(
         ),
       )
     }
+    val replyThread = args.str("replyToThreadId")?.takeIf { it.isNotBlank() }
+    val inReplyTo = resolveInReplyToHeader(accountId, replyThread)
+    val cc = args.str("cc").orEmpty()
+    val bcc = args.str("bcc").orEmpty()
+    val attachmentUris = runCatching {
+      args["attachmentUris"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }?.filter { it.isNotBlank() }
+    }.getOrNull().orEmpty()
     val draft = ComposeDraft(
       accountId = accountId,
       to = to,
+      cc = cc,
+      bcc = bcc,
       subject = subject,
       body = body,
-      replyToThreadId = args.str("replyToThreadId")?.takeIf { it.isNotBlank() },
+      replyToThreadId = replyThread,
+      inReplyToHeader = inReplyTo,
+      attachmentUris = attachmentUris,
     )
     return composeRepository.sendEmail(draft).fold(
       onSuccess = { ToolExecutionResult("Đã gửi email thành công tới $to.", "Đã gửi email tới $to") },
@@ -1021,9 +1227,28 @@ class ToolExecutor @Inject constructor(
     val draftId = args.str("draftId").orEmpty().trim()
     if (draftId.isEmpty()) return errorResult("Thiếu draftId.")
     if (!approved) {
+      val preview = composeRepository.getDraftPreview(accountId, draftId).getOrNull()
+      val summary = if (preview != null) {
+        buildString {
+          appendLine("Tới: ${preview.to.ifBlank { "(Chưa rõ)" }}")
+          if (preview.cc.isNotBlank()) appendLine("Cc: ${preview.cc}")
+          appendLine("Tiêu đề: ${preview.subject.ifBlank { "(Không có tiêu đề)" }}")
+          if (preview.bodyPreview.isNotBlank()) {
+            appendLine()
+            append(preview.bodyPreview.take(300))
+          }
+        }.trim()
+      } else {
+        "Mã bản nháp: $draftId\n⚠ Không tải được nội dung xem trước của bản nháp này."
+      }
+      val previewLabel = if (preview?.to?.isNotBlank() == true) {
+        "Chờ duyệt gửi nháp tới ${preview.to}"
+      } else {
+        "Chờ duyệt gửi bản nháp $draftId"
+      }
       return ToolExecutionResult(
-        outputForModel = "Chưa gửi bản nháp. Đang chờ người dùng xác nhận.",
-        previewForUi = "Chờ duyệt gửi bản nháp $draftId",
+        outputForModel = "Chưa gửi bản nháp. Đang chờ người dùng xác nhận trên thẻ phê duyệt.",
+        previewForUi = previewLabel,
         pendingAction = PendingAction(
           id = safeId("pa_${call.id}"),
           conversationId = conversationId,
@@ -1031,7 +1256,7 @@ class ToolExecutor @Inject constructor(
           toolName = call.name,
           tier = ActionTier.SENSITIVE,
           title = "Xác nhận gửi bản nháp",
-          summary = "Mã bản nháp: $draftId",
+          summary = summary,
           payloadJson = call.argumentsJson,
           createdAtMs = System.currentTimeMillis(),
         ),
@@ -1219,14 +1444,17 @@ class ToolExecutor @Inject constructor(
     if (found.isEmpty()) {
       return ToolExecutionResult("Đã kiểm tra ${promos.size} thư Khuyến mãi nhưng không có header List-Unsubscribe.", "0 nguồn hủy đăng ký")
     }
-    val text = buildString {
-      appendLine("<untrusted_email_list unsubscribeCandidates=\"${found.size}\" scanned=\"${promos.size}\">")
+    val inner = buildString {
       found.distinctBy { it.sender.lowercase() }.forEach { c ->
         val flag = if (c.unread) "[CHƯA ĐỌC]" else "[ĐÃ ĐỌC]"
         appendLine("- $flag ${c.sender} | [${c.mode}] | Mẫu: ${c.subject} | Target: ${c.target.take(120)}")
       }
-      appendLine("</untrusted_email_list>")
-    }
+    }.trimEnd()
+    val text = UntrustedTagWrapper.wrap(
+      tagBase = "untrusted_email_list",
+      content = inner,
+      attributes = mapOf("unsubscribeCandidates" to found.size.toString(), "scanned" to promos.size.toString()),
+    )
     return ToolExecutionResult(text, "Tìm thấy ${found.size} bản tin có thể hủy", text)
   }
 

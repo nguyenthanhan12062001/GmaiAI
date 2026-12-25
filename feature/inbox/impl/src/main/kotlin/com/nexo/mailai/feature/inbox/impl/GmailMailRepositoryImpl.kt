@@ -13,6 +13,7 @@ import com.nexo.mailai.core.database.OutboxEntity
 import com.nexo.mailai.core.model.LocalRuleAction
 import com.nexo.mailai.core.model.MailFolder
 import com.nexo.mailai.core.model.MailLabel
+import com.nexo.mailai.core.model.MailSearchPage
 import com.nexo.mailai.core.model.MailThreadSummary
 import com.nexo.mailai.core.model.OutboxItem
 import com.nexo.mailai.core.model.OutboxStatus
@@ -21,18 +22,24 @@ import com.nexo.mailai.core.network.GmailApiService
 import com.nexo.mailai.core.network.GmailCreateLabelRequestDto
 import com.nexo.mailai.core.network.GmailMimeCodec
 import com.nexo.mailai.core.network.GmailModifyRequestDto
+import android.content.Context
 import com.nexo.mailai.core.network.GmailSendRequestDto
+import com.nexo.mailai.core.network.OutboxAttachmentHelper
+import com.nexo.mailai.core.network.OutboxWorkScheduler
 import com.nexo.mailai.core.network.toAppError
 import com.nexo.mailai.feature.inbox.api.MailRepository
 import dagger.Binds
 import dagger.Module
 import dagger.hilt.InstallIn
+import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -42,15 +49,19 @@ import javax.inject.Singleton
 
 @Singleton
 class GmailMailRepositoryImpl @Inject constructor(
+  @ApplicationContext private val appContext: Context,
   private val api: GmailApiService,
   private val tokenProvider: AccountTokenProvider,
   private val accountDao: AccountDao,
   private val mailDao: MailDao,
   private val outboxDao: OutboxDao,
   private val localRuleDao: LocalRuleDao,
+  private val outboxWorkScheduler: OutboxWorkScheduler,
   private val json: Json,
   private val dispatchers: AppDispatchers,
 ) : MailRepository {
+
+  private val metadataSemaphore = Semaphore(permits = 4)
 
   private suspend fun <T> withAuth(accountId: String, block: suspend (String) -> T): T {
     val token = tokenProvider.getAccessToken(accountId).getOrThrow()
@@ -117,9 +128,11 @@ class GmailMailRepositoryImpl @Inject constructor(
       val summaries = coroutineScope {
         refs.map { ref ->
           async {
-            runCatching {
-              withAuth(accountId) { auth -> api.getThreadMetadata(auth, ref.id) }
-            }.getOrNull()?.let { GmailMimeCodec.toThreadSummary(accountId, it) }
+            metadataSemaphore.withPermit {
+              runCatching {
+                withAuth(accountId) { auth -> api.getThreadMetadata(auth, ref.id) }
+              }.getOrNull()?.let { GmailMimeCodec.toThreadSummary(accountId, it) }
+            }
           }
         }.awaitAll().filterNotNull()
       }
@@ -229,19 +242,38 @@ class GmailMailRepositoryImpl @Inject constructor(
     accountId: String,
     query: String,
     maxResults: Int,
-  ): Result<List<MailThreadSummary>> = runCatchingCancellable {
+  ): Result<List<MailThreadSummary>> = searchThreadsPage(accountId, query, maxResults, null).map { it.threads }
+
+  override suspend fun searchThreadsPage(
+    accountId: String,
+    query: String,
+    maxResults: Int,
+    pageToken: String?,
+  ): Result<MailSearchPage> = runCatchingCancellable {
     withContext(dispatchers.io) {
       val listDto = withAuth(accountId) { auth ->
-        api.listThreads(auth = auth, query = query.ifBlank { null }, maxResults = maxResults.coerceIn(1, 30))
+        api.listThreads(
+          auth = auth,
+          query = query.ifBlank { null },
+          maxResults = maxResults.coerceIn(1, 30),
+          pageToken = pageToken?.takeIf { it.isNotBlank() },
+        )
       }
-      coroutineScope {
+      val threads = coroutineScope {
         listDto.threads.orEmpty().map { ref ->
           async {
-            runCatching { withAuth(accountId) { auth -> api.getThreadMetadata(auth, ref.id) } }
-              .getOrNull()?.let { GmailMimeCodec.toThreadSummary(accountId, it) }
+            metadataSemaphore.withPermit {
+              runCatching { withAuth(accountId) { auth -> api.getThreadMetadata(auth, ref.id) } }
+                .getOrNull()?.let { GmailMimeCodec.toThreadSummary(accountId, it) }
+            }
           }
         }.awaitAll().filterNotNull()
       }
+      MailSearchPage(
+        threads = threads,
+        nextPageToken = listDto.nextPageToken?.takeIf { it.isNotBlank() },
+        resultSizeEstimate = listDto.resultSizeEstimate ?: threads.size,
+      )
     }
   }
 
@@ -319,6 +351,9 @@ class GmailMailRepositoryImpl @Inject constructor(
   }
 
   override suspend fun enqueueOutbox(item: OutboxItem): Result<Unit> = runCatchingCancellable {
+    val persistedUris = withContext(dispatchers.io) {
+      OutboxAttachmentHelper.persistForOutbox(appContext, item.id, item.attachmentUris)
+    }
     outboxDao.upsert(
       OutboxEntity(
         id = item.id,
@@ -330,7 +365,7 @@ class GmailMailRepositoryImpl @Inject constructor(
         body = item.body,
         replyToThreadId = item.replyToThreadId,
         inReplyToHeader = item.inReplyToHeader,
-        attachmentUrisJson = json.encodeToString(item.attachmentUris),
+        attachmentUrisJson = json.encodeToString(persistedUris),
         status = item.status.name,
         lastError = item.lastError,
         createdAtMs = item.createdAtMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
@@ -339,6 +374,7 @@ class GmailMailRepositoryImpl @Inject constructor(
         scheduledAtMs = item.scheduledAtMs,
       ),
     )
+    outboxWorkScheduler.schedule(item.id, item.scheduledAtMs)
   }
 
   override suspend fun flushOutbox(accountId: String): Result<Int> = runCatchingCancellable {
@@ -354,7 +390,9 @@ class GmailMailRepositoryImpl @Inject constructor(
         val ccList = runCatching { json.decodeFromString<List<String>>(entity.ccJson) }.getOrDefault(emptyList())
         val bccList = runCatching { json.decodeFromString<List<String>>(entity.bccJson) }.getOrDefault(emptyList())
         if (toList.isEmpty()) continue
-        outboxDao.upsert(entity.copy(status = OutboxStatus.SENDING.name))
+        if (outboxDao.claimForSending(entity.id) == 0) continue
+        val uriStrings = runCatching { json.decodeFromString<List<String>>(entity.attachmentUrisJson) }.getOrDefault(emptyList())
+        val attachments = OutboxAttachmentHelper.readAttachments(appContext, uriStrings)
         val raw = GmailMimeCodec.buildRfc2822Raw(
           fromEmail = accountEmail,
           to = toList,
@@ -364,6 +402,7 @@ class GmailMailRepositoryImpl @Inject constructor(
           body = entity.body,
           inReplyTo = entity.inReplyToHeader,
           htmlBody = entity.htmlBody,
+          attachments = attachments,
         )
         runCatching {
           withAuth(accountId) { auth ->
@@ -377,6 +416,8 @@ class GmailMailRepositoryImpl @Inject constructor(
           }
         }.onSuccess {
           outboxDao.deleteById(entity.id)
+          outboxWorkScheduler.cancel(entity.id)
+          OutboxAttachmentHelper.deleteOutboxAttachments(appContext, entity.id)
           sentCount++
         }.onFailure { err ->
           outboxDao.upsert(
@@ -393,7 +434,11 @@ class GmailMailRepositoryImpl @Inject constructor(
   }
 
   override suspend fun deleteOutboxItem(id: String): Result<Unit> = runCatchingCancellable {
+    outboxWorkScheduler.cancel(id)
     outboxDao.deleteById(id)
+    withContext(dispatchers.io) {
+      OutboxAttachmentHelper.deleteOutboxAttachments(appContext, id)
+    }
   }
 
   override suspend fun clearAccountCache(accountId: String): Result<Unit> = runCatchingCancellable {

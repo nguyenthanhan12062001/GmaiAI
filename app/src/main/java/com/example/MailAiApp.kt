@@ -225,7 +225,7 @@ fun MailAiApp(
             onOpenThread = { accountId, threadId ->
               navController.navigate(ThreadDetailRoute(accountId, threadId))
             },
-            onOpenCompose = { accountId, to, subject, body, replyThreadId, inReplyTo ->
+            onOpenCompose = { accountId, to, subject, body, replyThreadId, inReplyTo, attachmentUris ->
               navController.navigate(
                 ComposeRoute(
                   accountId = accountId,
@@ -234,6 +234,7 @@ fun MailAiApp(
                   initialSubject = subject,
                   initialBody = body,
                   inReplyToHeader = inReplyTo,
+                  initialAttachmentUris = attachmentUris,
                 ),
               )
             },
@@ -294,6 +295,7 @@ fun MailAiApp(
             initialBody = route.initialBody,
             replyToThreadId = route.replyToThreadId,
             inReplyToHeader = route.inReplyToHeader,
+            initialAttachmentUris = route.initialAttachmentUris,
             onBack = { navController.popBackStack() },
             onSent = { navController.popBackStack() },
           )
@@ -332,7 +334,7 @@ private fun MainWorkspaceShell(
   onAddAccount: () -> Unit,
   onReLogin: (String?) -> Unit,
   onOpenThread: (String, String) -> Unit,
-  onOpenCompose: (String, String, String, String, String?, String?) -> Unit,
+  onOpenCompose: (String, String, String, String, String?, String?, List<String>) -> Unit,
   onOpenSettings: () -> Unit,
   onOpenAbout: () -> Unit,
   pendingAskThread: Pair<String, String>? = null,
@@ -546,7 +548,7 @@ private fun MainWorkspaceShell(
                   if (isExpanded) selectedPaneThread = accId to tid else onOpenThread(accId, tid)
                 },
                 onOpenCompose = {
-                  activeAccount?.accountId?.let { onOpenCompose(it, "", "", "", null, null) }
+                  activeAccount?.accountId?.let { onOpenCompose(it, "", "", "", null, null, emptyList()) }
                 },
                 onReLogin = onReLogin,
               )
@@ -561,7 +563,7 @@ private fun MainWorkspaceShell(
                   showBackButton = false,
                   onBack = { selectedPaneThread = null },
                   onReply = { to, subj, body, replyTid, inReplyTo ->
-                    onOpenCompose(accId, to, subj, body, replyTid.ifBlank { null }, inReplyTo)
+                    onOpenCompose(accId, to, subj, body, replyTid.ifBlank { null }, inReplyTo, emptyList())
                   },
                   onAskAi = { threadId, subject ->
                     assistantVm.onEvent(AssistantUiEvent.OpenForThread(threadId, subject))
@@ -591,7 +593,10 @@ private fun MainWorkspaceShell(
                 if (isExpanded) selectedPaneThread = accId to tid else onOpenThread(accId, tid)
               },
               onOpenCompose = { accId, to, subj, body ->
-                onOpenCompose(accId, to, subj, body, null, null)
+                onOpenCompose(accId, to, subj, body, null, null, emptyList())
+              },
+              onAttachFileToCompose = { accId, uri, fileName ->
+                onOpenCompose(accId, "", "Gửi tệp: $fileName", "", null, null, listOf(uri))
               },
               onRequestReLogin = { onReLogin(activeAccount?.email) },
               onAiRewriteInline = assistantVm::rewriteInlineDraft,

@@ -99,4 +99,71 @@ class GmailMimeCodecTest {
     assertEquals("https://example.com/unsub", detail.unsubscribeUrl)
     assertTrue(detail.unsubscribePostOneClick)
   }
+
+  @Test
+  fun buildRfc2822Raw_multipartMixedIncludesAttachmentsAndNestedHtml() {
+    val fileBytes = "Hợp đồng PDF giả lập".toByteArray(Charsets.UTF_8)
+    val raw = GmailMimeCodec.buildRfc2822Raw(
+      fromEmail = "me@example.com",
+      to = listOf("client@example.com"),
+      subject = "Gửi hợp đồng",
+      body = "Xem file đính kèm nhé.",
+      inReplyTo = "<prev-msg@example.com>",
+      htmlBody = "<p>Xem file đính kèm nhé.</p>",
+      attachments = listOf(
+        MimeAttachment(
+          fileName = "hợp \"đồng\"/v1.pdf",
+          mimeType = "application/pdf",
+          bytes = fileBytes,
+        ),
+      ),
+    )
+    assertTrue(raw.contains("Content-Type: multipart/mixed;"))
+    assertTrue(raw.contains("Content-Type: multipart/alternative;"))
+    assertTrue(raw.contains("Content-Type: application/pdf;"))
+    assertTrue(raw.contains("Content-Disposition: attachment;"))
+    assertTrue(raw.contains("In-Reply-To: <prev-msg@example.com>"))
+    assertTrue(raw.contains("References: <prev-msg@example.com>"))
+    val encodedFile = GmailMimeCodec.encodeBase64MimeBytes(fileBytes)
+    assertTrue(raw.contains(encodedFile))
+    assertFalse(raw.contains("filename=\"hợp \"đồng\"/v1.pdf\""))
+  }
+
+  @Test
+  fun toThreadSummary_detectsNestedMultipartAttachments() {
+    val dto = GmailThreadDto(
+      id = "t_att",
+      messages = listOf(
+        GmailMessageDto(
+          id = "m_att",
+          threadId = "t_att",
+          labelIds = listOf("INBOX", "UNREAD"),
+          internalDate = "1735000000000",
+          payload = GmailPayloadDto(
+            mimeType = "multipart/mixed",
+            headers = listOf(
+              GmailHeaderDto("From", "Alice <alice@example.com>"),
+              GmailHeaderDto("Subject", "Invoice Q4"),
+            ),
+            parts = listOf(
+              GmailPayloadDto(
+                mimeType = "multipart/alternative",
+                parts = listOf(
+                  GmailPayloadDto(mimeType = "text/plain"),
+                  GmailPayloadDto(mimeType = "text/html"),
+                ),
+              ),
+              GmailPayloadDto(
+                mimeType = "application/pdf",
+                filename = "invoice.pdf",
+                body = GmailBodyDto(attachmentId = "ANGjdJ_123"),
+              ),
+            ),
+          ),
+        ),
+      ),
+    )
+    val summary = GmailMimeCodec.toThreadSummary("acc_1", dto)
+    assertTrue(summary != null && summary.hasAttachments)
+  }
 }

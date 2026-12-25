@@ -2,6 +2,7 @@ package com.nexo.mailai.feature.inbox.api
 
 import com.nexo.mailai.core.model.MailFolder
 import com.nexo.mailai.core.model.MailLabel
+import com.nexo.mailai.core.model.MailSearchPage
 import com.nexo.mailai.core.model.MailThreadSummary
 import com.nexo.mailai.core.model.OutboxItem
 import kotlinx.coroutines.flow.Flow
@@ -27,6 +28,12 @@ interface MailRepository {
   suspend fun refreshLabels(accountId: String): Result<List<MailLabel>>
   suspend fun createLabel(accountId: String, name: String): Result<MailLabel>
   suspend fun searchThreads(accountId: String, query: String, maxResults: Int = 15): Result<List<MailThreadSummary>>
+  suspend fun searchThreadsPage(
+    accountId: String,
+    query: String,
+    maxResults: Int = 15,
+    pageToken: String? = null,
+  ): Result<MailSearchPage>
   suspend fun setUnread(accountId: String, threadId: String, unread: Boolean): Result<Unit>
   suspend fun setStarred(accountId: String, threadId: String, starred: Boolean): Result<Unit>
   suspend fun archiveThread(accountId: String, threadId: String): Result<Unit>

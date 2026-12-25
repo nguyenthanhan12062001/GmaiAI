@@ -58,6 +58,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -78,6 +79,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nexo.mailai.core.common.EmailValidator
+import com.nexo.mailai.core.common.MailSafetyRules
 import com.nexo.mailai.core.common.formatByteSize
 import com.nexo.mailai.core.designsystem.MailAiPalette
 import kotlinx.coroutines.delay
@@ -215,6 +217,10 @@ fun InlineDraftComposerCard(
   fun runRewrite(instruction: String) {
     val rewriter = onAiRewrite ?: return
     if (isRewriting) return
+    if (current.body.isBlank()) {
+      localError = "Chưa có nội dung email để chỉnh sửa bằng AI."
+      return
+    }
     val prevBody = current.body
     isRewriting = true
     localError = null
@@ -229,7 +235,8 @@ fun InlineDraftComposerCard(
           )
         }
         .onFailure { err ->
-          localError = "Chỉnh nhanh AI thất bại: ${err.message}"
+          val formatted = MailSafetyRules.formatAiError(null, err.localizedMessage ?: err.message)
+          localError = "${formatted.title}: ${formatted.message}"
         }
       isRewriting = false
     }
@@ -602,6 +609,7 @@ fun InlineDraftComposerCard(
                     imageVector = Icons.Outlined.Close,
                     contentDescription = "Gỡ tệp đính kèm",
                     modifier = Modifier
+                      .minimumInteractiveComponentSize()
                       .padding(start = 4.dp)
                       .size(16.dp)
                       .clickable {

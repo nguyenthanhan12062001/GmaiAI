@@ -285,3 +285,87 @@ data class PromptTemplateEntity(
   val category: String = "general",
   val updatedAtMs: Long,
 )
+
+@Entity(
+  tableName = "tracked_records",
+  indices = [
+    Index(value = ["accountId", "type", "status"]),
+    Index(value = ["accountId", "threadId"]),
+  ],
+)
+data class TrackedRecordEntity(
+  @PrimaryKey val id: String,
+  val accountId: String,
+  val type: String, // "commitment" | "expense" | "waiting_reply"
+  val title: String,
+  val counterparty: String = "",
+  val amount: String = "",
+  val currency: String = "",
+  val dueAtMs: Long = 0L,
+  val status: String = "open", // "open" | "done" | "dismissed"
+  val threadId: String = "",
+  val messageId: String = "",
+  val notes: String = "",
+  val createdAtMs: Long,
+  val updatedAtMs: Long,
+)
+
+@Entity(
+  tableName = "attachment_index",
+  indices = [
+    Index(value = ["accountId", "indexedAtMs"]),
+    Index(value = ["accountId", "threadId"]),
+  ],
+)
+data class IndexedAttachmentEntity(
+  @PrimaryKey val id: String,
+  val accountId: String,
+  val threadId: String,
+  val messageId: String,
+  val attachmentId: String,
+  val fileName: String,
+  val senderName: String,
+  val subject: String,
+  val extractedText: String,
+  val indexedAtMs: Long,
+)
+
+@Entity(
+  tableName = "mail_merge_jobs",
+  indices = [
+    Index(value = ["accountId", "updatedAtMs"]),
+    Index(value = ["conversationId", "updatedAtMs"]),
+  ],
+)
+data class MailMergeJobEntity(
+  @PrimaryKey val id: String,
+  val accountId: String,
+  val conversationId: String,
+  val subjectTemplate: String,
+  val bodyTemplate: String,
+  val sourceFilesJson: String,
+  val status: String, // "preview" | "running" | "paused" | "completed" | "cancelled" | "failed"
+  val totalCount: Int,
+  val sentCount: Int,
+  val failedCount: Int,
+  val lastError: String? = null,
+  val createdAtMs: Long,
+  val updatedAtMs: Long,
+)
+
+@Entity(
+  tableName = "mail_merge_rows",
+  indices = [
+    Index(value = ["jobId", "status", "rowIndex"]),
+  ],
+)
+data class MailMergeRowEntity(
+  @PrimaryKey val id: String,
+  val jobId: String,
+  val rowIndex: Int,
+  val recipientEmail: String,
+  val rowDataJson: String,
+  val status: String, // "pending" | "sending" | "sent" | "failed" | "skipped"
+  val error: String? = null,
+  val sentAtMs: Long = 0L,
+)

@@ -192,7 +192,7 @@ data class PendingAction(
 @Serializable
 data class AiArtifact(
   val id: String,
-  val kind: String, // "draft" | "digest"
+  val kind: String, // "draft" | "digest" | "file" | "chart" | "calendar" | "triage"
   val title: String,
   val content: String,
   val toEmail: String? = null,
@@ -201,6 +201,97 @@ data class AiArtifact(
   val draftId: String? = null,
   val isSent: Boolean = false,
   val sentAtMs: Long? = null,
+  val fileName: String? = null,
+  val filePath: String? = null,
+  val mimeType: String? = null,
+  val sizeBytes: Long = 0L,
+  val chartJson: String? = null,
+  val metaJson: String? = null,
+)
+
+@Serializable
+data class ChartDataPoint(
+  val label: String,
+  val value: Double,
+  val valueFormatted: String = "",
+)
+
+@Serializable
+data class ChartArtifactData(
+  val chartType: String = "bar", // "bar" | "line" | "pie"
+  val title: String,
+  val subtitle: String = "",
+  val unit: String = "",
+  val points: List<ChartDataPoint> = emptyList(),
+)
+
+@Serializable
+data class CalendarProposalMeta(
+  val title: String,
+  val description: String = "",
+  val location: String = "",
+  val startAtMs: Long = 0L,
+  val endAtMs: Long = 0L,
+  val attendees: List<String> = emptyList(),
+  val allDay: Boolean = false,
+)
+
+@Serializable
+data class TriageThreadCardItem(
+  val threadId: String,
+  val senderName: String,
+  val senderEmail: String,
+  val subject: String,
+  val summary: String,
+  val suggestedReply: String = "",
+  val priority: String = "normal", // "high" | "normal" | "low"
+  val actionHint: String = "reply", // "reply" | "archive" | "remind"
+)
+
+@Serializable
+data class TriageDeckMeta(
+  val items: List<TriageThreadCardItem> = emptyList(),
+)
+
+@Serializable
+data class TrackedRecord(
+  val id: String,
+  val accountId: String,
+  val type: String, // "commitment" | "expense" | "waiting_reply"
+  val title: String,
+  val counterparty: String = "",
+  val amount: String = "",
+  val currency: String = "",
+  val dueAtMs: Long = 0L,
+  val status: String = "open", // "open" | "done" | "dismissed"
+  val threadId: String = "",
+  val messageId: String = "",
+  val notes: String = "",
+  val createdAtMs: Long = 0L,
+  val updatedAtMs: Long = 0L,
+)
+
+@Serializable
+data class AttachmentSearchHit(
+  val id: String,
+  val threadId: String,
+  val messageId: String,
+  val attachmentId: String,
+  val fileName: String,
+  val senderName: String,
+  val subject: String,
+  val excerpt: String,
+)
+
+@Serializable
+data class MailMergeJobSummary(
+  val id: String,
+  val subjectTemplate: String,
+  val status: String,
+  val totalCount: Int,
+  val sentCount: Int,
+  val failedCount: Int,
+  val lastError: String? = null,
 )
 
 @Serializable

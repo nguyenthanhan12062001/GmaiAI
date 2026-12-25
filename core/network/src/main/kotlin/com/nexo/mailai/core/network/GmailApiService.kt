@@ -145,8 +145,8 @@ interface GmailApiService {
   suspend fun getThreadMetadata(
     @Header("Authorization") auth: String,
     @Path("id") threadId: String,
-    @Query("format") format: String = "metadata",
-    @Query("metadataHeaders") headers: List<String> = listOf("From", "Subject", "Date"),
+    @Query("format") format: String = "full",
+    @Query("fields") fields: String = THREAD_LIST_METADATA_FIELDS,
   ): GmailThreadDto
 
   @POST("gmail/v1/users/me/threads/{id}/modify")
@@ -203,10 +203,26 @@ interface GmailApiService {
     @Body request: GmailDraftSendRequestDto,
   ): GmailMessageDto
 
+  @GET("gmail/v1/users/me/drafts/{id}")
+  suspend fun getDraft(
+    @Header("Authorization") auth: String,
+    @Path("id") draftId: String,
+    @Query("format") format: String = "full",
+  ): GmailDraftResponseDto
+
   @GET("gmail/v1/users/me/messages/{messageId}/attachments/{id}")
   suspend fun getAttachment(
     @Header("Authorization") auth: String,
     @Path("messageId") messageId: String,
     @Path("id") attachmentId: String,
   ): GmailAttachmentDto
+
+  companion object {
+    /** Minimal projection returning headers + nested attachment metadata without large base64 body.data payloads. */
+    const val THREAD_LIST_METADATA_FIELDS =
+      "id,historyId,messages(id,threadId,labelIds,snippet,internalDate," +
+        "payload(mimeType,filename,headers,body/attachmentId," +
+        "parts(mimeType,filename,body/attachmentId," +
+        "parts(mimeType,filename,body/attachmentId))))"
+  }
 }

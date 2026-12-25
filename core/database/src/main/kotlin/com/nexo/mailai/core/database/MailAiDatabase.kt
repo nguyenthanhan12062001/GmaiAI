@@ -48,8 +48,12 @@ import javax.inject.Singleton
     UsageEventEntity::class,
     ThreadAiCacheEntity::class,
     PromptTemplateEntity::class,
+    TrackedRecordEntity::class,
+    IndexedAttachmentEntity::class,
+    MailMergeJobEntity::class,
+    MailMergeRowEntity::class,
   ],
-  version = 7,
+  version = 8,
   exportSchema = false,
 )
 abstract class MailAiDatabase : RoomDatabase() {
@@ -65,6 +69,9 @@ abstract class MailAiDatabase : RoomDatabase() {
   abstract fun usageEventDao(): UsageEventDao
   abstract fun threadAiCacheDao(): ThreadAiCacheDao
   abstract fun promptTemplateDao(): PromptTemplateDao
+  abstract fun trackedRecordDao(): TrackedRecordDao
+  abstract fun indexedAttachmentDao(): IndexedAttachmentDao
+  abstract fun mailMergeDao(): MailMergeDao
 
   companion object {
     val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -244,6 +251,96 @@ abstract class MailAiDatabase : RoomDatabase() {
         )
         db.execSQL(
           "CREATE INDEX IF NOT EXISTS index_prompt_templates_accountId_updatedAtMs ON prompt_templates (accountId, updatedAtMs)",
+        )
+      }
+    }
+
+    val MIGRATION_7_8 = object : Migration(7, 8) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+          """CREATE TABLE IF NOT EXISTS tracked_records (
+            id TEXT NOT NULL PRIMARY KEY,
+            accountId TEXT NOT NULL,
+            type TEXT NOT NULL,
+            title TEXT NOT NULL,
+            counterparty TEXT NOT NULL DEFAULT '',
+            amount TEXT NOT NULL DEFAULT '',
+            currency TEXT NOT NULL DEFAULT '',
+            dueAtMs INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'open',
+            threadId TEXT NOT NULL DEFAULT '',
+            messageId TEXT NOT NULL DEFAULT '',
+            notes TEXT NOT NULL DEFAULT '',
+            createdAtMs INTEGER NOT NULL,
+            updatedAtMs INTEGER NOT NULL
+          )""".trimIndent(),
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS index_tracked_records_accountId_type_status ON tracked_records (accountId, type, status)",
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS index_tracked_records_accountId_threadId ON tracked_records (accountId, threadId)",
+        )
+
+        db.execSQL(
+          """CREATE TABLE IF NOT EXISTS attachment_index (
+            id TEXT NOT NULL PRIMARY KEY,
+            accountId TEXT NOT NULL,
+            threadId TEXT NOT NULL,
+            messageId TEXT NOT NULL,
+            attachmentId TEXT NOT NULL,
+            fileName TEXT NOT NULL,
+            senderName TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            extractedText TEXT NOT NULL,
+            indexedAtMs INTEGER NOT NULL
+          )""".trimIndent(),
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS index_attachment_index_accountId_indexedAtMs ON attachment_index (accountId, indexedAtMs)",
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS index_attachment_index_accountId_threadId ON attachment_index (accountId, threadId)",
+        )
+
+        db.execSQL(
+          """CREATE TABLE IF NOT EXISTS mail_merge_jobs (
+            id TEXT NOT NULL PRIMARY KEY,
+            accountId TEXT NOT NULL,
+            conversationId TEXT NOT NULL,
+            subjectTemplate TEXT NOT NULL,
+            bodyTemplate TEXT NOT NULL,
+            sourceFilesJson TEXT NOT NULL,
+            status TEXT NOT NULL,
+            totalCount INTEGER NOT NULL,
+            sentCount INTEGER NOT NULL,
+            failedCount INTEGER NOT NULL,
+            lastError TEXT,
+            createdAtMs INTEGER NOT NULL,
+            updatedAtMs INTEGER NOT NULL
+          )""".trimIndent(),
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS index_mail_merge_jobs_accountId_updatedAtMs ON mail_merge_jobs (accountId, updatedAtMs)",
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS index_mail_merge_jobs_conversationId_updatedAtMs ON mail_merge_jobs (conversationId, updatedAtMs)",
+        )
+
+        db.execSQL(
+          """CREATE TABLE IF NOT EXISTS mail_merge_rows (
+            id TEXT NOT NULL PRIMARY KEY,
+            jobId TEXT NOT NULL,
+            rowIndex INTEGER NOT NULL,
+            recipientEmail TEXT NOT NULL,
+            rowDataJson TEXT NOT NULL,
+            status TEXT NOT NULL,
+            error TEXT,
+            sentAtMs INTEGER NOT NULL DEFAULT 0
+          )""".trimIndent(),
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS index_mail_merge_rows_jobId_status_rowIndex ON mail_merge_rows (jobId, status, rowIndex)",
         )
       }
     }
@@ -492,6 +589,7 @@ object DatabaseModule {
         MailAiDatabase.MIGRATION_4_5,
         MailAiDatabase.MIGRATION_5_6,
         MailAiDatabase.MIGRATION_6_7,
+        MailAiDatabase.MIGRATION_7_8,
       )
       .fallbackToDestructiveMigrationOnDowngrade(dropAllTables = true)
       .build()
@@ -508,4 +606,7 @@ object DatabaseModule {
   @Provides fun provideUsageEventDao(db: MailAiDatabase): UsageEventDao = db.usageEventDao()
   @Provides fun provideThreadAiCacheDao(db: MailAiDatabase): ThreadAiCacheDao = db.threadAiCacheDao()
   @Provides fun providePromptTemplateDao(db: MailAiDatabase): PromptTemplateDao = db.promptTemplateDao()
+  @Provides fun provideTrackedRecordDao(db: MailAiDatabase): TrackedRecordDao = db.trackedRecordDao()
+  @Provides fun provideIndexedAttachmentDao(db: MailAiDatabase): IndexedAttachmentDao = db.indexedAttachmentDao()
+  @Provides fun provideMailMergeDao(db: MailAiDatabase): MailMergeDao = db.mailMergeDao()
 }

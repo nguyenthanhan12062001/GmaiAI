@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -25,7 +26,9 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.ExpandLess
@@ -82,7 +85,9 @@ import com.nexo.mailai.core.database.EmailTemplateDao
 import com.nexo.mailai.core.database.EmailTemplateEntity
 import com.nexo.mailai.core.database.MailDao
 import com.nexo.mailai.core.database.UserPreferencesDataSource
+import android.content.Context
 import com.nexo.mailai.core.model.ComposeDraft
+import com.nexo.mailai.core.model.DraftPreview
 import com.nexo.mailai.core.model.EmailTemplate
 import com.nexo.mailai.core.model.OutboxItem
 import com.nexo.mailai.core.model.PreSendCheckResult
@@ -92,15 +97,18 @@ import com.nexo.mailai.core.network.GmailDraftRequestDto
 import com.nexo.mailai.core.network.GmailDraftSendRequestDto
 import com.nexo.mailai.core.network.GmailMimeCodec
 import com.nexo.mailai.core.network.GmailSendRequestDto
+import com.nexo.mailai.core.network.OutboxAttachmentHelper
 import com.nexo.mailai.core.network.toAppError
 import com.nexo.mailai.feature.assistant.api.AiTextHelper
 import com.nexo.mailai.feature.compose.api.ComposeRepository
+import dagger.hilt.android.qualifiers.ApplicationContext
 import com.nexo.mailai.feature.inbox.api.MailRepository
 import dagger.Binds
 import dagger.Module
 import dagger.hilt.InstallIn
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -118,6 +126,7 @@ import javax.inject.Singleton
 
 @Singleton
 class ComposeRepositoryImpl @Inject constructor(
+  @ApplicationContext private val appContext: Context,
   private val api: GmailApiService,
   private val tokenProvider: AccountTokenProvider,
   private val accountDao: AccountDao,
@@ -136,6 +145,9 @@ class ComposeRepositoryImpl @Inject constructor(
     val accountEmail = accountDao.getAccounts().firstOrNull { it.accountId == draft.accountId }?.email
       ?: throw AppError.AuthExpired()
 
+    val attachments = withContext(dispatchers.io) {
+      OutboxAttachmentHelper.readAttachments(appContext, draft.attachmentUris)
+    }
     val raw = GmailMimeCodec.buildRfc2822Raw(
       fromEmail = accountEmail,
       to = toList,
@@ -145,6 +157,7 @@ class ComposeRepositoryImpl @Inject constructor(
       body = draft.body,
       inReplyTo = draft.inReplyToHeader,
       htmlBody = draft.htmlBody,
+      attachments = attachments,
     )
     try {
       withContext(dispatchers.io) {
@@ -160,9 +173,13 @@ class ComposeRepositoryImpl @Inject constructor(
     } catch (e: Throwable) {
       val mapped = e.toAppError(accountEmail)
       if (mapped is AppError.Network && mapped.code == null) {
+        val outboxId = "outbox_${UUID.randomUUID()}"
+        val persistedUris = withContext(dispatchers.io) {
+          OutboxAttachmentHelper.persistForOutbox(appContext, outboxId, draft.attachmentUris)
+        }
         mailRepo.enqueueOutbox(
           OutboxItem(
-            id = "outbox_${UUID.randomUUID()}",
+            id = outboxId,
             accountId = draft.accountId,
             to = toList,
             cc = ccList,
@@ -171,7 +188,7 @@ class ComposeRepositoryImpl @Inject constructor(
             body = draft.body,
             replyToThreadId = draft.replyToThreadId?.takeIf { it.isNotBlank() },
             inReplyToHeader = draft.inReplyToHeader,
-            attachmentUris = draft.attachmentUris,
+            attachmentUris = persistedUris,
             lastError = "Đang chờ có mạng",
             createdAtMs = System.currentTimeMillis(),
             htmlBody = draft.htmlBody,
@@ -186,6 +203,9 @@ class ComposeRepositoryImpl @Inject constructor(
   override suspend fun saveDraft(draft: ComposeDraft): Result<String> = runCatchingCancellable {
     val accountEmail = accountDao.getAccounts().firstOrNull { it.accountId == draft.accountId }?.email
       ?: throw AppError.AuthExpired()
+    val attachments = withContext(dispatchers.io) {
+      OutboxAttachmentHelper.readAttachments(appContext, draft.attachmentUris)
+    }
     val raw = GmailMimeCodec.buildRfc2822Raw(
       fromEmail = accountEmail,
       to = parseEmails(draft.to).ifEmpty { listOf(accountEmail) },
@@ -195,6 +215,7 @@ class ComposeRepositoryImpl @Inject constructor(
       body = draft.body,
       inReplyTo = draft.inReplyToHeader,
       htmlBody = draft.htmlBody,
+      attachments = attachments,
     )
     withContext(dispatchers.io) {
       val token = tokenProvider.getAccessToken(draft.accountId).getOrThrow()
@@ -211,6 +232,31 @@ class ComposeRepositoryImpl @Inject constructor(
       api.sendDraft("Bearer $token", GmailDraftSendRequestDto(draftId))
     }
   }
+
+  override suspend fun getDraftPreview(accountId: String, draftId: String): Result<DraftPreview> = runCatchingCancellable {
+    withContext(dispatchers.io) {
+      val token = tokenProvider.getAccessToken(accountId).getOrThrow()
+      val dto = api.getDraft("Bearer $token", draftId, format = "full")
+      val msg = dto.message
+      val headers = msg?.payload?.headers.orEmpty()
+      val to = headers.firstOrNull { it.name.equals("To", ignoreCase = true) }?.value.orEmpty()
+      val cc = headers.firstOrNull { it.name.equals("Cc", ignoreCase = true) }?.value.orEmpty()
+      val subject = headers.firstOrNull { it.name.equals("Subject", ignoreCase = true) }?.value.orEmpty()
+      val body = msg?.let {
+        GmailMimeCodec.toThreadDetail(
+          accountId,
+          com.nexo.mailai.core.network.GmailThreadDto(id = it.threadId ?: draftId, messages = listOf(it)),
+        ).messages.firstOrNull()?.plainText
+      }.orEmpty().ifBlank { msg?.snippet.orEmpty() }
+      DraftPreview(
+        draftId = draftId,
+        to = to,
+        cc = cc,
+        subject = subject,
+        bodyPreview = body.take(400),
+      )
+    }
+  }
 }
 
 @Module
@@ -225,6 +271,7 @@ data class ComposeUiState(
   val isSending: Boolean = false,
   val isAssisting: Boolean = false,
   val aiPreviewText: String? = null,
+  val aiErrorMessage: String? = null,
   val isCheckingPreSend: Boolean = false,
   val preSendCheckResult: PreSendCheckResult? = null,
   val message: String? = null,
@@ -249,6 +296,7 @@ class ComposeViewModel @Inject constructor(
 
   private val _uiState = MutableStateFlow(ComposeUiState())
   val uiState: StateFlow<ComposeUiState> = _uiState.asStateFlow()
+  private var aiJob: Job? = null
 
   fun initAccount(accountId: String) {
     viewModelScope.launch {
@@ -345,7 +393,13 @@ class ComposeViewModel @Inject constructor(
       if (!silent) _uiState.update { it.copy(isSending = true, errorMessage = null) }
       val plainBody = RichTextHtmlCodec.toPlainText(draft.body)
       val htmlBody = RichTextHtmlCodec.toHtmlOrNull(draft.body)
-      composeRepo.saveDraft(draft.copy(body = plainBody, htmlBody = htmlBody))
+      composeRepo.saveDraft(
+        draft.copy(
+          body = plainBody,
+          htmlBody = htmlBody,
+          attachmentUris = _uiState.value.attachments.map { it.uriString },
+        ),
+      )
         .onSuccess {
           val hhmm = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
           _uiState.update {
@@ -375,22 +429,61 @@ class ComposeViewModel @Inject constructor(
     }
   }
 
-  fun runAiCoWriter(instruction: String, subject: String, body: String) {
-    viewModelScope.launch {
-      _uiState.update { it.copy(isAssisting = true, errorMessage = null) }
+  fun runAiCoWriter(
+    accountId: String,
+    replyToThreadId: String?,
+    instruction: String,
+    subject: String,
+    body: String,
+  ) {
+    aiJob?.cancel()
+    aiJob = viewModelScope.launch {
+      _uiState.update { it.copy(isAssisting = true, aiErrorMessage = null) }
       val p = prefs.preferences.first()
-      aiTextHelper.assistCompose(instruction, body, subject, p.aiProvider, p.kiloModelId)
+      val replyContext = if (!replyToThreadId.isNullOrBlank()) {
+        withContext(dispatchers.io) {
+          runCatching { mailDao.getThread(accountId, replyToThreadId) }.getOrNull()
+        }?.let { t ->
+          "Ngữ cảnh thư đang trả lời — Từ: ${t.senderName} <${t.senderEmail}>, Tiêu đề: ${t.subject}, Nội dung tóm tắt: ${t.snippet}"
+        }
+      } else null
+      val finalInstruction = if (replyContext != null) "$instruction\n$replyContext" else instruction
+      aiTextHelper.assistCompose(finalInstruction, body, subject, p.aiProvider, p.kiloModelId)
         .onSuccess { result ->
-          _uiState.update { it.copy(isAssisting = false, aiPreviewText = result) }
+          _uiState.update { it.copy(isAssisting = false, aiPreviewText = result, aiErrorMessage = null) }
         }
         .onFailure { e ->
-          _uiState.update { it.copy(isAssisting = false, errorMessage = e.localizedMessage ?: "AI không thể xử lý yêu cầu.") }
+          if (e is kotlinx.coroutines.CancellationException) return@onFailure
+          val providerLabel = if (p.aiProvider == com.nexo.mailai.core.model.AiProviderId.KILO_FREE) "Kilo Free" else "Gemini"
+          val formatted = MailSafetyRules.formatAiError(null, e.localizedMessage ?: e.message, providerLabel)
+          _uiState.update {
+            it.copy(
+              isAssisting = false,
+              aiErrorMessage = "${formatted.title}: ${formatted.message}",
+            )
+          }
         }
     }
   }
 
+  fun cancelAiCoWriter() {
+    aiJob?.cancel()
+    aiJob = null
+    _uiState.update { it.copy(isAssisting = false) }
+  }
+
+  fun updateAiPreview(text: String) {
+    _uiState.update { it.copy(aiPreviewText = text) }
+  }
+
+  fun clearAiError() {
+    _uiState.update { it.copy(aiErrorMessage = null) }
+  }
+
   fun clearAiPreview() {
-    _uiState.update { it.copy(aiPreviewText = null) }
+    aiJob?.cancel()
+    aiJob = null
+    _uiState.update { it.copy(isAssisting = false, aiPreviewText = null, aiErrorMessage = null) }
   }
 
   fun runPreSendAiCheck(subject: String, body: String, to: String, cc: String) {
@@ -432,6 +525,7 @@ fun ComposeScreen(
   initialBody: String = "",
   replyToThreadId: String? = null,
   inReplyToHeader: String? = null,
+  initialAttachmentUris: List<String> = emptyList(),
   onBack: () -> Unit,
   onSent: () -> Unit,
   viewModel: ComposeViewModel = hiltViewModel(),
@@ -439,7 +533,12 @@ fun ComposeScreen(
   val state by viewModel.uiState.collectAsStateWithLifecycle()
   val context = LocalContext.current
 
-  LaunchedEffect(accountId) { viewModel.initAccount(accountId) }
+  LaunchedEffect(accountId, initialAttachmentUris) {
+    viewModel.initAccount(accountId)
+    initialAttachmentUris.forEach { uriStr ->
+      if (uriStr.isNotBlank()) viewModel.addAttachment(resolveAttachmentMeta(context, uriStr))
+    }
+  }
 
   var toList by remember { mutableStateOf(EmailValidator.parseList(initialTo)) }
   var toInput by remember { mutableStateOf("") }
@@ -460,16 +559,26 @@ fun ComposeScreen(
 
   var showMenu by remember { mutableStateOf(false) }
   var showAiSheet by remember { mutableStateOf(false) }
+  var aiTone by remember { mutableStateOf("Trung lập") }
+  var aiLength by remember { mutableStateOf("Vừa") }
   var showScheduleDialog by remember { mutableStateOf(false) }
   var showTemplatePicker by remember { mutableStateOf(false) }
   var showSaveTemplateDialog by remember { mutableStateOf(false) }
   var showExitDialog by remember { mutableStateOf(false) }
   var preSendWarning by remember { mutableStateOf<String?>(null) }
 
-  fun setBodyWithUndo(newBody: String) {
-    if (newBody == body) return
-    undoStack = (undoStack + body).takeLast(15)
+  fun pushUndoSnapshot(snapshot: String = body) {
+    if (undoStack.lastOrNull() == snapshot) return
+    undoStack = (undoStack + snapshot).takeLast(15)
     redoStack = emptyList()
+  }
+
+  fun setBodyWithUndo(newBody: String, forceSnapshot: Boolean = false) {
+    if (newBody == body) return
+    val deltaLen = kotlin.math.abs(newBody.length - body.length)
+    val boundary = forceSnapshot || body.isEmpty() || deltaLen > 8 ||
+      newBody.endsWith('\n') || (newBody.endsWith(' ') && !body.endsWith(' '))
+    if (boundary) pushUndoSnapshot(body)
     body = newBody
   }
 
@@ -708,6 +817,32 @@ fun ComposeScreen(
               label = { Text("Chữ ký") },
             )
           }
+          if (undoStack.isNotEmpty()) {
+            IconButton(
+              onClick = {
+                val prev = undoStack.lastOrNull() ?: return@IconButton
+                undoStack = undoStack.dropLast(1)
+                redoStack = redoStack + body
+                body = prev
+              },
+              modifier = Modifier.testTag("compose_undo_button"),
+            ) {
+              Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Hoàn tác", modifier = Modifier.size(18.dp))
+            }
+          }
+          if (redoStack.isNotEmpty()) {
+            IconButton(
+              onClick = {
+                val next = redoStack.lastOrNull() ?: return@IconButton
+                redoStack = redoStack.dropLast(1)
+                undoStack = undoStack + body
+                body = next
+              },
+              modifier = Modifier.testTag("compose_redo_button"),
+            ) {
+              Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "Làm lại", modifier = Modifier.size(18.dp))
+            }
+          }
         }
 
         // G3 Instant 0-token heuristic warning banner
@@ -771,7 +906,7 @@ fun ComposeScreen(
             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
             modifier = Modifier
               .fillMaxWidth()
-              .height(340.dp)
+              .heightIn(min = 340.dp)
               .testTag("compose_body_input"),
           )
         }
@@ -800,7 +935,14 @@ fun ComposeScreen(
   if (showAiSheet) {
     AiCoWriterBottomSheet(
       isAssisting = state.isAssisting,
+      hasExistingBody = body.isNotBlank(),
+      isReplying = !replyToThreadId.isNullOrBlank(),
       previewText = state.aiPreviewText,
+      errorMessage = state.aiErrorMessage,
+      selectedTone = aiTone,
+      selectedLength = aiLength,
+      onSelectTone = { aiTone = it },
+      onSelectLength = { aiLength = it },
       canUndo = undoStack.isNotEmpty(),
       canRedo = redoStack.isNotEmpty(),
       onUndo = {
@@ -815,14 +957,19 @@ fun ComposeScreen(
         undoStack = undoStack + body
         body = next
       },
-      onRunPrompt = { inst -> viewModel.runAiCoWriter(inst, subject, body) },
+      onRunPrompt = { inst ->
+        viewModel.runAiCoWriter(accountId, replyToThreadId, inst, subject, body)
+      },
+      onCancelAssist = viewModel::cancelAiCoWriter,
+      onPreviewChange = viewModel::updateAiPreview,
+      onClearError = viewModel::clearAiError,
       onApplyReplace = { text ->
-        setBodyWithUndo(text)
+        setBodyWithUndo(text, forceSnapshot = true)
         viewModel.clearAiPreview()
         showAiSheet = false
       },
       onApplyAppend = { text ->
-        setBodyWithUndo(if (body.isBlank()) text else "${body.trimEnd()}\n\n$text")
+        setBodyWithUndo(if (body.isBlank()) text else "${body.trimEnd()}\n\n$text", forceSnapshot = true)
         viewModel.clearAiPreview()
         showAiSheet = false
       },

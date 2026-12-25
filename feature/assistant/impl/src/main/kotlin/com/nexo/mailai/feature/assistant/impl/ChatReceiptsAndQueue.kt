@@ -55,6 +55,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.nexo.mailai.core.common.MailSafetyRules
 import com.nexo.mailai.core.common.formatMailTimestamp
 import com.nexo.mailai.core.designsystem.MailAiPalette
 import com.nexo.mailai.core.model.AiMemoryItem
@@ -346,8 +347,13 @@ fun TaskProgressCard(
             text = if (interrupted) "Tác vụ bị gián đoạn" else "Tác vụ đang tạm dừng",
             style = MaterialTheme.typography.titleSmall,
           )
+          val formattedReason = remember(conversation.taskPauseReason) {
+            conversation.taskPauseReason?.takeIf { it.isNotBlank() }?.let { raw ->
+              MailSafetyRules.formatAiError(rawTitle = null, rawMessage = raw).message
+            }
+          }
           Text(
-            text = conversation.taskPauseReason?.take(140) ?: "Tiến độ đã được lưu. Bạn có thể tiếp tục mà không bị lặp lại thao tác ghi.",
+            text = formattedReason ?: "Tiến độ đã được lưu. Bạn có thể tiếp tục mà không bị lặp lại thao tác ghi.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 2,

@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -90,8 +91,10 @@ import com.nexo.mailai.core.model.SideQuestionEntry
 import com.nexo.mailai.core.model.StepStatus
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
@@ -715,12 +718,95 @@ fun PendingApprovalCard(
       accountSignature = accountSignature,
       onAiRewrite = onAiRewrite,
       onSend = { to, subject, body ->
-        onApprove(buildSendEmailPayloadJson(to, subject, body, parsed.replyToThreadId))
+        onApprove(buildSendEmailPayloadJson(to, "", "", subject, body, emptyList(), parsed.replyToThreadId))
+      },
+      onSendWithExtras = { to, cc, bcc, subject, body, attachments ->
+        onApprove(buildSendEmailPayloadJson(to, cc, bcc, subject, body, attachments, parsed.replyToThreadId))
       },
       onCancelApproval = onDeny,
       onOpenCompose = onOpenCompose,
       modifier = modifier,
     )
+    return
+  }
+
+  if (action.toolName == "ask_user") {
+    val parsedAsk = remember(action.payloadJson) { parseAskUserPayload(action.payloadJson, action.title) }
+    var customAnswer by remember(action.id) { mutableStateOf("") }
+    Surface(
+      shape = MailAiChatShapes.RichCard,
+      color = MaterialTheme.colorScheme.surfaceContainerLow,
+      border = BorderStroke(MailAiChatShapes.HairlineWidth, MaterialTheme.colorScheme.outlineVariant.copy(alpha = MailAiChatShapes.SoftBorderAlpha)),
+      tonalElevation = 2.dp,
+      modifier = modifier.fillMaxWidth().testTag("ask_user_card_${action.id}"),
+    ) {
+      Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text(
+            parsedAsk.question,
+            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f),
+          )
+          Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.primaryContainer,
+          ) {
+            Text(
+              "Chọn 1 mục",
+              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+              color = MaterialTheme.colorScheme.onPrimaryContainer,
+              modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            )
+          }
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+          parsedAsk.options.forEachIndexed { idx, opt ->
+            OutlinedButton(
+              onClick = { onApprove(buildAskUserPayloadJson(parsedAsk.question, opt)) },
+              enabled = !status.isBusy,
+              shape = RoundedCornerShape(12.dp),
+              modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("ask_user_opt_${action.id}_$idx"),
+            ) {
+              Text(opt, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.fillMaxWidth())
+            }
+          }
+        }
+        if (parsedAsk.allowCustom) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            OutlinedTextField(
+              value = customAnswer,
+              onValueChange = { customAnswer = it },
+              placeholder = { Text("Hoặc nhập câu trả lời khác…") },
+              singleLine = true,
+              modifier = Modifier.weight(1f).testTag("ask_user_custom_input_${action.id}"),
+            )
+            Button(
+              onClick = { onApprove(buildAskUserPayloadJson(parsedAsk.question, customAnswer.trim())) },
+              enabled = !status.isBusy && customAnswer.isNotBlank(),
+              modifier = Modifier.heightIn(min = 48.dp).testTag("ask_user_custom_send_${action.id}"),
+            ) {
+              Text("Gửi")
+            }
+          }
+        }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+          TextButton(
+            onClick = { onDeny("") },
+            enabled = !status.isBusy,
+            modifier = Modifier.heightIn(min = 48.dp).testTag("ask_user_skip_${action.id}"),
+          ) {
+            Text("Bỏ qua")
+          }
+        }
+      }
+    }
     return
   }
 
@@ -786,34 +872,65 @@ fun ArtifactCard(
   onSaveDraft: (to: String, cc: String, bcc: String, subject: String, body: String, attachments: List<String>) -> Unit = { _, _, _, _, _, _ -> },
   onSendDraft: (to: String, cc: String, bcc: String, subject: String, body: String, attachments: List<String>) -> Unit = { _, _, _, _, _, _ -> },
   onOpenSentThread: (() -> Unit)? = null,
+  onAttachToCompose: ((fileUri: String, fileName: String) -> Unit)? = null,
+  onOpenThread: ((String) -> Unit)? = null,
+  onNotify: (String) -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
-  if (artifact.kind == "draft") {
-    InlineDraftComposerCard(
-      keyId = artifact.id,
-      headerLabel = "Bản nháp email",
-      initialTo = artifact.toEmail.orEmpty(),
-      initialSubject = artifact.subject.orEmpty(),
-      initialBody = artifact.content,
-      isSent = artifact.isSent,
-      sentAtMs = artifact.sentAtMs,
-      status = status,
-      replyContextSubject = replyContextSubject,
-      accountSignature = accountSignature,
-      editState = editState,
-      onEditStateChange = onEditStateChange,
-      senderSuggestions = senderSuggestions,
-      onQuerySenders = onQuerySenders,
-      onAiRewrite = onAiRewrite,
-      onSend = { to, subj, body -> onSendDraft(to, "", "", subj, body, emptyList()) },
-      onSendWithExtras = onSendDraft,
-      onSaveDraft = { to, subj, body -> onSaveDraft(to, "", "", subj, body, emptyList()) },
-      onSaveDraftWithExtras = onSaveDraft,
-      onOpenCompose = onOpenCompose,
-      onOpenSentThread = onOpenSentThread,
-      modifier = modifier,
-    )
-    return
+  when (artifact.kind) {
+    "draft" -> {
+      InlineDraftComposerCard(
+        keyId = artifact.id,
+        headerLabel = "Bản nháp email",
+        initialTo = artifact.toEmail.orEmpty(),
+        initialSubject = artifact.subject.orEmpty(),
+        initialBody = artifact.content,
+        isSent = artifact.isSent,
+        sentAtMs = artifact.sentAtMs,
+        status = status,
+        replyContextSubject = replyContextSubject,
+        accountSignature = accountSignature,
+        editState = editState,
+        onEditStateChange = onEditStateChange,
+        senderSuggestions = senderSuggestions,
+        onQuerySenders = onQuerySenders,
+        onAiRewrite = onAiRewrite,
+        onSend = { to, subj, body -> onSendDraft(to, "", "", subj, body, emptyList()) },
+        onSendWithExtras = onSendDraft,
+        onSaveDraft = { to, subj, body -> onSaveDraft(to, "", "", subj, body, emptyList()) },
+        onSaveDraftWithExtras = onSaveDraft,
+        onOpenCompose = onOpenCompose,
+        onOpenSentThread = onOpenSentThread,
+        modifier = modifier,
+      )
+      return
+    }
+    "file" -> {
+      FileArtifactCard(
+        artifact = artifact,
+        onAttachToCompose = onAttachToCompose,
+        onNotify = onNotify,
+        modifier = modifier,
+      )
+      return
+    }
+    "chart" -> {
+      ChartArtifactCard(artifact = artifact, modifier = modifier)
+      return
+    }
+    "calendar" -> {
+      CalendarArtifactCard(artifact = artifact, onNotify = onNotify, modifier = modifier)
+      return
+    }
+    "triage" -> {
+      TriageDeckArtifactCard(
+        artifact = artifact,
+        onOpenThread = { tid -> onOpenThread?.invoke(tid) },
+        onOpenCompose = onOpenCompose,
+        modifier = modifier,
+      )
+      return
+    }
   }
 
   Surface(
@@ -853,16 +970,48 @@ private fun parseSendEmailPayload(raw: String): SendEmailPayload {
 
 private fun buildSendEmailPayloadJson(
   to: String,
+  cc: String,
+  bcc: String,
   subject: String,
   body: String,
+  attachmentUris: List<String>,
   replyToThreadId: String?,
 ): String = buildJsonObject {
   put("to", JsonPrimitive(to))
+  if (cc.isNotBlank()) put("cc", JsonPrimitive(cc))
+  if (bcc.isNotBlank()) put("bcc", JsonPrimitive(bcc))
   put("subject", JsonPrimitive(subject))
   put("body", JsonPrimitive(body))
+  if (attachmentUris.isNotEmpty()) {
+    put("attachmentUris", buildJsonArray { attachmentUris.forEach { add(JsonPrimitive(it)) } })
+  }
   if (!replyToThreadId.isNullOrBlank()) {
     put("replyToThreadId", JsonPrimitive(replyToThreadId))
   }
+}.toString()
+
+private data class AskUserPayload(
+  val question: String,
+  val options: List<String>,
+  val allowCustom: Boolean,
+)
+
+private fun parseAskUserPayload(raw: String, fallbackQuestion: String): AskUserPayload {
+  val obj = runCatching { payloadJsonCodec.parseToJsonElement(raw).jsonObject }.getOrNull()
+  val q = obj?.get("question")?.jsonPrimitive?.contentOrNull?.takeUnless { it == "null" || it.isBlank() }
+    ?: fallbackQuestion
+  val opts = runCatching {
+    obj?.get("options")?.jsonArray?.mapNotNull {
+      it.jsonPrimitive.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() && s != "null" }
+    }
+  }.getOrNull().orEmpty()
+  val allowCustom = obj?.get("allowCustom")?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: true
+  return AskUserPayload(q, opts, allowCustom)
+}
+
+private fun buildAskUserPayloadJson(question: String, selected: String): String = buildJsonObject {
+  put("question", JsonPrimitive(question))
+  put("selected", JsonPrimitive(selected))
 }.toString()
 
 @OptIn(ExperimentalMaterial3Api::class)

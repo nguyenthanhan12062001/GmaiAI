@@ -61,6 +61,13 @@ data class MailThreadSummary(
 )
 
 @Serializable
+data class MailSearchPage(
+  val threads: List<MailThreadSummary>,
+  val nextPageToken: String? = null,
+  val resultSizeEstimate: Int = 0,
+)
+
+@Serializable
 data class MailAttachment(
   val id: String,
   val messageId: String,
@@ -145,6 +152,15 @@ data class ComposeDraft(
   val replyToThreadId: String? = null,
   val inReplyToHeader: String? = null,
   val attachmentUris: List<String> = emptyList(),
+)
+
+@Serializable
+data class DraftPreview(
+  val draftId: String,
+  val to: String = "",
+  val cc: String = "",
+  val subject: String = "",
+  val bodyPreview: String = "",
 )
 
 @Serializable

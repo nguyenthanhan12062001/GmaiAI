@@ -303,9 +303,9 @@ fun SmartEntityChipsRow(
 @Composable
 fun ActionImpactBadge(tier: ActionTier, toolName: String) {
   val (label, color) = when {
-    toolName.contains("trash") || toolName.contains("delete") || toolName == "batch_email_action" ->
+    toolName.contains("trash") || toolName.contains("delete") || toolName == "batch_email_action" || toolName == "mail_merge_send" ->
       "Cảnh báo cao" to MaterialTheme.colorScheme.error
-    tier == ActionTier.SENSITIVE ->
+    tier == ActionTier.SENSITIVE || toolName == "mail_merge_test" || toolName == "analyze_writing_style" ->
       "Cần xác nhận" to MailAiPalette.WarningAmber
     else ->
       "An toàn" to MailAiPalette.SuccessMint
