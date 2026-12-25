@@ -1,0 +1,60 @@
+MailAI — Giấy phép sử dụng phi thương mại (Non-Commercial License)
+
+Bản quyền (c) 2026 Tác giả MailAI. Mọi quyền được bảo lưu trừ những quyền được cấp rõ ràng dưới đây.
+
+-------------------------------------------------------------------------------
+1. Mục đích phi thương mại được phép
+-------------------------------------------------------------------------------
+Bạn được phép sao chép, xem, biên dịch, chạy và chỉnh sửa mã nguồn của dự án
+MailAI chỉ cho các mục đích phi thương mại, bao gồm:
+  - Học tập, nghiên cứu cá nhân và sử dụng cho nhu cầu riêng.
+  - Giảng dạy, thuyết trình học thuật hoặc đồ án không sinh lợi nhuận.
+  - Đóng góp bản vá, kiểm thử hoặc báo lỗi cho dự án gốc.
+
+Mọi bản sao hoặc phiên bản chỉnh sửa được chia sẻ lại phải giữ nguyên thông báo
+bản quyền này, ghi rõ nguồn gốc từ MailAI và nêu rõ những thay đổi đã thực hiện.
+
+-------------------------------------------------------------------------------
+2. Các hành vi bị cấm nếu chưa có chấp thuận bằng văn bản
+-------------------------------------------------------------------------------
+Nếu không có sự cho phép trước bằng văn bản từ chủ sở hữu bản quyền, bạn không được:
+  - Bán, cho thuê, cấp phép lại hoặc thu phí truy cập đối với phần mềm hoặc bản
+    sao/bản phái sinh của phần mềm.
+  - Tích hợp mã nguồn hoặc bản build vào sản phẩm, dịch vụ thương mại, SaaS
+    hoặc ứng dụng có quảng cáo/thu phí.
+  - Dùng tên, logo hoặc nhận diện thương hiệu "MailAI" để quảng bá bản phân
+    phối riêng mà không có sự đồng ý rõ ràng.
+
+-------------------------------------------------------------------------------
+3. Quyền lợi & Từ chối bảo đảm
+-------------------------------------------------------------------------------
+Phần mềm được cung cấp theo nguyên trạng ("nguyên hiện trạng"), không kèm theo
+bất kỳ bảo đảm nào (dù rõ ràng hay ngụ ý) về khả năng vận hành, tính chính xác,
+độ bảo mật hoặc sự phù hợp cho một mục đích cụ thể. Trong mọi trường hợp, tác
+giả không chịu trách nhiệm đối với bất kỳ thiệt hại trực tiếp hay gián tiếp
+nào phát sinh từ việc sử dụng hoặc không thể sử dụng phần mềm.
+
+-------------------------------------------------------------------------------
+4. Quyền của bên thứ ba
+-------------------------------------------------------------------------------
+Các thư viện mã nguồn mở và dịch vụ bên thứ ba (như AndroidX, Jetpack Compose,
+Kotlin, Hilt, Room, Retrofit, OkHttp, Firebase, Google Play Services...) vẫn
+chịu sự điều chỉnh bởi giấy phép riêng của từng nhà phát hành.
+
+-------------------------------------------------------------------------------
+5. Liên hệ cấp phép thương mại
+-------------------------------------------------------------------------------
+Để xin phép sử dụng cho mục đích thương mại, vui lòng liên hệ trực tiếp chủ sở
+hữu repository này trước khi triển khai.
+
+-------------------------------------------------------------------------------
+English Summary (For Reference)
+-------------------------------------------------------------------------------
+Copyright (c) 2026 MailAI Author. All rights reserved except as expressly granted.
+This repository may be viewed, built, run, and modified for personal, educational,
+research, and other strictly non-commercial purposes, provided this copyright
+notice and attribution to MailAI are preserved and changes are clearly noted.
+Commercial distribution, sale, licensing, advertising-supported redistribution,
+or integration into commercial products/services requires prior written consent
+from the copyright holder. Third-party dependencies remain under their own
+licenses. The software is provided as-is without warranties or liability.

@@ -5,6 +5,7 @@
 ![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-Material%203-4285F4?logo=jetpackcompose&logoColor=white)
 ![Architecture](https://img.shields.io/badge/Modules-18%20Clean%20Feature--API%2FImpl-0F172A)
 ![Channel](https://img.shields.io/badge/Version-1.0.0--beta.1-F59E0B)
+![License](https://img.shields.io/badge/License-Non--Commercial-DC2626)
 
 Ứng dụng **Gmail Client đa tài khoản tích hợp Trợ lý AI** dành cho Android, xây dựng theo kiến trúc **18 module** (`:feature:<name>:{api,impl}`), **local-first**, **unidirectional data flow (MVI / StateFlow)** và giao diện tối **Material Design 3** thích ứng (Compact / Medium / Expanded).
 
@@ -155,3 +156,10 @@ Ký số release trên CI sử dụng `gradle/ci-signing.init.gradle.kts` (khôn
 - **Không lưu cứng API key hay secret** trong mã nguồn; các thông tin nhạy cảm được quản lý qua `.env` / GitHub Secrets / Firebase App Check.
 - **Tách biệt nội dung email không tin cậy:** Dùng `UntrustedTagWrapper` (delimiter nonce ngẫu nhiên + escape tag) và `SecretRedactor` trước khi đưa nội dung vào luồng AI hoặc log.
 - **Quyền tối thiểu (Google Play compliant):** Chọn ảnh/tài liệu qua Photo Picker không cần quyền đọc bộ nhớ rộng; `CAMERA` và `POST_NOTIFICATIONS` chỉ xin tại runtime khi người dùng kích hoạt tính năng tương ứng; hẹn giờ dùng `AlarmManager.setAndAllowWhileIdle` (không dùng `USE_EXACT_ALARM`).
+
+---
+
+## Giấy phép
+
+Dự án này được phát hành theo **Giấy phép sử dụng phi thương mại (Non-Commercial License)** — chỉ cho phép xem, biên dịch, chạy và chỉnh sửa cho mục đích cá nhân, học tập và nghiên cứu. Nghiêm cấm sử dụng hoặc phân phối cho mục đích thương mại khi chưa có chấp thuận bằng văn bản từ chủ sở hữu bản quyền. Xem chi tiết tại [`LICENSE`](LICENSE).
+
