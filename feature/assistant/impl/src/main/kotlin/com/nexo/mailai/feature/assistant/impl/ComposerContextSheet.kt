@@ -1,5 +1,10 @@
 package com.nexo.mailai.feature.assistant.impl
 
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -18,6 +23,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AttachFile
+import androidx.compose.material.icons.outlined.CameraAlt
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Label
@@ -31,11 +37,19 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import java.io.File
 
 data class ContextAttachmentChip(
   val id: String,
@@ -44,9 +58,15 @@ data class ContextAttachmentChip(
   val detail: String = "",
 )
 
+private fun createTempCameraImageUri(context: Context): Uri {
+  val dir = File(context.cacheDir, "attachments").apply { mkdirs() }
+  val file = File(dir, "cam_${System.currentTimeMillis()}.jpg")
+  return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+}
+
 /**
  * `+` context picker sheet for ComposerInputLayout (3.5):
- * attach a recent Gmail thread, scope to a label, or pick image/PDF file.
+ * attach a recent Gmail thread, scope to a label, capture photo via camera, or pick image/PDF file.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -59,6 +79,24 @@ fun ComposerContextSheet(
   onDismiss: () -> Unit,
 ) {
   val context = LocalContext.current
+  var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+
+  val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+    val captured = pendingCameraUri
+    if (ok && captured != null) {
+      onAttachFile(ContextAttachmentChip(captured.toString(), "file", "Ảnh chụp", captured.toString()))
+      onDismiss()
+    }
+  }
+  val cameraPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+    if (granted) {
+      val uri = createTempCameraImageUri(context)
+      pendingCameraUri = uri
+      cameraLauncher.launch(uri)
+    } else {
+      Toast.makeText(context, "Cần quyền Camera để chụp ảnh đính kèm.", Toast.LENGTH_SHORT).show()
+    }
+  }
   val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
     if (uri != null) {
       onAttachFile(ContextAttachmentChip(uri.toString(), "file", "Ảnh đính kèm", uri.toString()))
@@ -89,25 +127,46 @@ fun ComposerContextSheet(
         Surface(
           shape = RoundedCornerShape(14.dp),
           color = MaterialTheme.colorScheme.surfaceContainerHigh,
+          onClick = {
+            val hasPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+            if (hasPerm) {
+              val uri = createTempCameraImageUri(context)
+              pendingCameraUri = uri
+              cameraLauncher.launch(uri)
+            } else {
+              cameraPermLauncher.launch(Manifest.permission.CAMERA)
+            }
+          },
+          modifier = Modifier.weight(1f).testTag("context_camera_button"),
+        ) {
+          Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(12.dp)) {
+            Icon(Icons.Outlined.CameraAlt, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.width(6.dp))
+            Text("Chụp ảnh", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+          }
+        }
+        Surface(
+          shape = RoundedCornerShape(14.dp),
+          color = MaterialTheme.colorScheme.surfaceContainerHigh,
           onClick = { imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-          modifier = Modifier.weight(1f),
+          modifier = Modifier.weight(1f).testTag("context_pick_image_button"),
         ) {
           Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(12.dp)) {
             Icon(Icons.Outlined.Image, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-            Spacer(Modifier.width(8.dp))
-            Text("Chọn ảnh", style = MaterialTheme.typography.labelLarge)
+            Spacer(Modifier.width(6.dp))
+            Text("Chọn ảnh", style = MaterialTheme.typography.labelLarge, maxLines = 1)
           }
         }
         Surface(
           shape = RoundedCornerShape(14.dp),
           color = MaterialTheme.colorScheme.surfaceContainerHigh,
           onClick = { docPicker.launch(arrayOf("application/pdf", "text/plain", "text/csv")) },
-          modifier = Modifier.weight(1f),
+          modifier = Modifier.weight(1f).testTag("context_pick_doc_button"),
         ) {
           Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(12.dp)) {
             Icon(Icons.Outlined.AttachFile, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-            Spacer(Modifier.width(8.dp))
-            Text("Chọn PDF/TXT", style = MaterialTheme.typography.labelLarge)
+            Spacer(Modifier.width(6.dp))
+            Text("PDF/TXT", style = MaterialTheme.typography.labelLarge, maxLines = 1)
           }
         }
       }

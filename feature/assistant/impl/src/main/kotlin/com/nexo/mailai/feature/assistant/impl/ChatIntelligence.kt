@@ -40,25 +40,36 @@ object SmartContextRouter {
     "bản nháp", "draft", "inbox", "đính kèm", "sếp", "đối tác", "khách hàng", "nhãn", "lưu trữ", "xóa thư",
   )
   private val briefingHints = listOf("bản tin sáng", "tóm tắt hôm nay", "morning briefing", "briefing", "tổng hợp sáng")
-  private val webHints = listOf("tin tức", "giá", "hôm nay", "mới nhất", "google", "web", "link", "tìm trên mạng", "thời tiết", "tỷ giá", "tài liệu")
+  private val webHints = listOf("tin tức", "giá cả", "giá bán", "giá vàng", "giá xăng", "giá cổ phiếu", "giá hôm nay", "mức giá", "hôm nay", "mới nhất", "google", "web", "link", "tìm trên mạng", "thời tiết", "tỷ giá", "tài liệu")
   private val memoryHints = listOf("ghi nhớ", "nhớ giúp", "sở thích", "thói quen", "văn phong", "tôi thích", "tôi luôn")
   private val heavyHints = listOf("tất cả", "so sánh", "phân tích sâu", "bảng", "tổng hợp", "nhiều bước", "hàng loạt", "kiểm toán")
+
+  private val phraseRegexCache = java.util.concurrent.ConcurrentHashMap<String, Regex>()
+
+  internal fun containsWholePhrase(haystack: String, phrase: String): Boolean {
+    val p = phrase.trim().lowercase()
+    if (p.isEmpty()) return false
+    val regex = phraseRegexCache.getOrPut(p) {
+      Regex("(?<![\\p{L}\\p{N}])${Regex.escape(p)}(?![\\p{L}\\p{N}])", RegexOption.IGNORE_CASE)
+    }
+    return regex.containsMatchIn(haystack)
+  }
 
   fun classify(rawQuery: String, hasGmail: Boolean, hasAttachedThread: Boolean): SmartRoutingDecision {
     val q = rawQuery.lowercase()
     val norm = VietnameseNorm.fold(q)
     val phishing = PhishingRiskDetector.isSuspiciousText(rawQuery)
     val route = when {
-      briefingHints.any { it in q } && hasGmail -> ChatRouteKind.BRIEFING
-      hasAttachedThread || (hasGmail && gmailHints.any { it in q }) -> ChatRouteKind.GMAIL
-      webHints.any { it in q } -> ChatRouteKind.WEB
-      memoryHints.any { it in q } -> ChatRouteKind.MEMORY
+      briefingHints.any { containsWholePhrase(q, it) } && hasGmail -> ChatRouteKind.BRIEFING
+      hasAttachedThread || (hasGmail && gmailHints.any { containsWholePhrase(q, it) }) -> ChatRouteKind.GMAIL
+      webHints.any { containsWholePhrase(q, it) } -> ChatRouteKind.WEB
+      memoryHints.any { containsWholePhrase(q, it) } -> ChatRouteKind.MEMORY
       else -> ChatRouteKind.GENERAL
     }
     val expanded = if (route == ChatRouteKind.GMAIL || route == ChatRouteKind.BRIEFING) {
       QueryExpander.expandHints(rawQuery, norm)
     } else emptyList()
-    val heavy = rawQuery.length > 180 || heavyHints.any { it in q }
+    val heavy = rawQuery.length > 180 || heavyHints.any { containsWholePhrase(q, it) }
     return SmartRoutingDecision(
       route = route,
       expandedKeywords = expanded,

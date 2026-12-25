@@ -9,6 +9,18 @@ enum class AiProviderId(val displayName: String) {
 }
 
 @Serializable
+enum class GeminiThinkingMode(
+  val labelVi: String,
+  val summaryVi: String,
+) {
+  AUTO("Tự động", "Flash-Lite tối thiểu · Hydrogen/Helium thấp"),
+  MINIMAL("Tối thiểu", "Siêu nhanh · Ít suy nghĩ"),
+  LOW("Thấp", "Cân bằng tốc độ và suy luận"),
+  MEDIUM("Trung bình", "Suy luận kỹ hơn"),
+  HIGH("Cao", "Suy luận sâu nhất · Chậm hơn"),
+}
+
+@Serializable
 data class AiModelInfo(
   val id: String,
   val displayName: String,
@@ -525,6 +537,8 @@ data class AppPreferences(
   val themeMode: ThemeMode = ThemeMode.DARK,
   val activeAccountId: String? = null,
   val aiProvider: AiProviderId = AiProviderId.GEMINI,
+  val geminiModelId: String = "gemini-4-hydrogen",
+  val geminiThinkingLevel: GeminiThinkingMode = GeminiThinkingMode.AUTO,
   val kiloEnabledWithConsent: Boolean = false,
   val kiloModelId: String = "kilo-auto/free",
   val memoryEnabled: Boolean = true,

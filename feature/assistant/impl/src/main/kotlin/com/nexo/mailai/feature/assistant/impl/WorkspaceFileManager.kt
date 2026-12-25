@@ -24,262 +24,6 @@ import java.util.zip.ZipOutputStream
 import javax.inject.Inject
 import javax.inject.Singleton
 
-data class XlsxSheetInput(
-  val name: String,
-  val headers: List<String>,
-  val rows: List<List<String>>,
-)
-
-data class WorkspaceFileInfo(
-  val fileId: String,
-  val fileName: String,
-  val relativePath: String,
-  val absolutePath: String,
-  val mimeType: String,
-  val sizeBytes: Long,
-  val modifiedAtMs: Long,
-)
-
-/** Pure-Kotlin sanitization, CSV formula escaping, Zip-Slip guard & OOXML XLSX writer. */
-internal object WorkspaceFilePolicy {
-  const val MAX_FILE_BYTES = 5L * 1024L * 1024L
-  const val MAX_CONVERSATION_BYTES = 50L * 1024L * 1024L
-  const val MAX_ZIP_ENTRIES = 50
-  const val MAX_UNZIP_TOTAL_BYTES = 25L * 1024L * 1024L
-
-  private val signedNumberRegex = Regex("""^[+-]?\d+([.,]\d+)?$""")
-
-  fun safeSegment(raw: String): String =
-    raw.replace(Regex("[^a-zA-Z0-9._-]"), "_").trim('.').take(72).ifBlank { "default" }
-
-  fun normalizeFormat(rawFormat: String?, fallbackName: String): String {
-    val f = rawFormat?.trim()?.lowercase().orEmpty().removePrefix(".")
-    if (f in setOf("txt", "md", "csv", "json", "html", "xlsx", "pdf", "zip")) return f
-    val ext = fallbackName.substringAfterLast('.', "").trim().lowercase()
-    return if (ext in setOf("txt", "md", "csv", "json", "html", "xlsx", "pdf", "zip")) ext else "txt"
-  }
-
-  fun mimeTypeForExtension(ext: String): String = when (ext.lowercase()) {
-    "txt" -> "text/plain"
-    "md" -> "text/markdown"
-    "csv" -> "text/csv"
-    "json" -> "application/json"
-    "html" -> "text/html"
-    "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    "pdf" -> "application/pdf"
-    "zip" -> "application/zip"
-    else -> "application/octet-stream"
-  }
-
-  fun sanitizeFileName(rawName: String, forcedExt: String? = null): String {
-    val stripped = rawName
-      .replace('\\', '/')
-      .substringAfterLast('/')
-      .replace("..", "")
-      .replace(Regex("[\\u0000-\\u001F<>:\"|?*]"), "_")
-      .trim(' ', '.')
-    val baseRaw = if (forcedExt != null) {
-      stripped.substringBeforeLast('.').ifBlank { stripped }
-    } else {
-      stripped
-    }
-    val safeBase = baseRaw
-      .replace(Regex("[^\\p{L}0-9._\\-\\s()]"), "_")
-      .replace(Regex("\\s+"), "_")
-      .trim('_', '.', ' ')
-      .take(64)
-      .ifBlank { "tep_tin" }
-    val ext = forcedExt?.lowercase()?.trim('.')?.takeIf { it.isNotBlank() }
-    return if (ext != null) "$safeBase.$ext" else safeBase
-  }
-
-  /** Prevents CSV/Excel formula injection (=, +, -, @, tab, CR) unless plain signed number. */
-  fun escapeCsvCell(value: String): String {
-    val clean = value.replace("\r\n", "\n").replace('\r', '\n')
-    val trimmed = clean.trimStart()
-    val neutralized = if (
-      trimmed.isNotEmpty() &&
-      trimmed[0] in charArrayOf('=', '+', '-', '@', '\t') &&
-      !signedNumberRegex.matches(trimmed)
-    ) {
-      "'$clean"
-    } else {
-      clean
-    }
-    val needsQuotes = neutralized.any { it == ',' || it == '"' || it == '\n' || it == ';' }
-    return if (needsQuotes) "\"${neutralized.replace("\"", "\"\"")}\"" else neutralized
-  }
-
-  fun encodeCsvWithBom(headers: List<String>, rows: List<List<String>>): ByteArray {
-    val sb = StringBuilder()
-    sb.append('\uFEFF')
-    if (headers.isNotEmpty()) {
-      sb.append(headers.joinToString(",") { escapeCsvCell(it) }).append("\r\n")
-    }
-    rows.forEach { row ->
-      sb.append(row.joinToString(",") { escapeCsvCell(it) }).append("\r\n")
-    }
-    return sb.toString().toByteArray(StandardCharsets.UTF_8)
-  }
-
-  fun isSafeZipEntryPath(entryName: String): Boolean {
-    if (entryName.isBlank()) return false
-    if (entryName.contains('\u0000')) return false
-    if (entryName.startsWith("/") || entryName.startsWith("\\")) return false
-    if (entryName.contains(':')) return false
-    val normalized = entryName.replace('\\', '/')
-    val segments = normalized.split('/')
-    return segments.none { it == ".." || it == "." }
-  }
-
-  fun columnIndexToLetters(indexZeroBased: Int): String {
-    var n = indexZeroBased + 1
-    val sb = StringBuilder()
-    while (n > 0) {
-      val rem = (n - 1) % 26
-      sb.append(('A'.code + rem).toChar())
-      n = (n - 1) / 26
-    }
-    return sb.reverse().toString()
-  }
-
-  private fun xmlEscape(text: String): String = buildString(text.length) {
-    text.forEach { ch ->
-      when (ch) {
-        '&' -> append("&amp;")
-        '<' -> append("&lt;")
-        '>' -> append("&gt;")
-        '"' -> append("&quot;")
-        '\'' -> append("&apos;")
-        else -> {
-          val code = ch.code
-          if (code == 0x9 || code == 0xA || code == 0xD || code >= 0x20) append(ch)
-        }
-      }
-    }
-  }
-
-  private fun shouldWriteAsNumericCell(raw: String): Boolean {
-    val t = raw.trim()
-    if (t.isEmpty()) return false
-    // Preserve leading zeros (phone numbers, postal codes, invoice IDs) as strings.
-    if (t.length > 1 && t.startsWith("0") && t[1].isDigit()) return false
-    if (t.startsWith("+")) return false
-    val number = t.toDoubleOrNull() ?: return false
-    if (!number.isFinite()) return false
-    // Very long integer (>12 digits) stays text to preserve precision in Excel.
-    if (t.count { it.isDigit() } > 12) return false
-    return true
-  }
-
-  /** Builds a minimal valid OOXML .xlsx package with inline strings & safe numeric cells (zero formulas). */
-  fun buildXlsxBytes(sheetsInput: List<XlsxSheetInput>): ByteArray {
-    val sheets = if (sheetsInput.isEmpty()) {
-      listOf(XlsxSheetInput("Sheet1", emptyList(), emptyList()))
-    } else {
-      sheetsInput.mapIndexed { idx, s ->
-        val cleanName = s.name.replace(Regex("[\\\\/?*\\[\\]:]"), "_").trim().take(28).ifBlank { "Sheet${idx + 1}" }
-        s.copy(name = cleanName)
-      }
-    }
-    val baos = ByteArrayOutputStream()
-    ZipOutputStream(baos).use { zip ->
-      // [Content_Types].xml
-      val contentTypes = buildString {
-        append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
-        append("""<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">""")
-        append("""<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>""")
-        append("""<Default Extension="xml" ContentType="application/xml"/>""")
-        append("""<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>""")
-        append("""<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>""")
-        sheets.indices.forEach { i ->
-          append("""<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>""")
-        }
-        append("""</Types>""")
-      }
-      putZipXml(zip, "[Content_Types].xml", contentTypes)
-
-      // _rels/.rels
-      val rootRels = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        |<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-        |<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
-        |</Relationships>""".trimMargin()
-      putZipXml(zip, "_rels/.rels", rootRels)
-
-      // xl/workbook.xml
-      val workbook = buildString {
-        append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
-        append("""<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">""")
-        append("""<sheets>""")
-        sheets.forEachIndexed { idx, s ->
-          append("""<sheet name="${xmlEscape(s.name)}" sheetId="${idx + 1}" r:id="rId${idx + 1}"/>""")
-        }
-        append("""</sheets></workbook>""")
-      }
-      putZipXml(zip, "xl/workbook.xml", workbook)
-
-      // xl/_rels/workbook.xml.rels
-      val wbRels = buildString {
-        append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
-        append("""<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">""")
-        sheets.indices.forEach { idx ->
-          append("""<Relationship Id="rId${idx + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${idx + 1}.xml"/>""")
-        }
-        append("""<Relationship Id="rId${sheets.size + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>""")
-        append("""</Relationships>""")
-      }
-      putZipXml(zip, "xl/_rels/workbook.xml.rels", wbRels)
-
-      // xl/styles.xml (bold header style index=1, normal index=0)
-      val styles = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        |<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-        |<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts>
-        |<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
-        |<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
-        |<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-        |<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>
-        |</styleSheet>""".trimMargin()
-      putZipXml(zip, "xl/styles.xml", styles)
-
-      // xl/worksheets/sheetN.xml
-      sheets.forEachIndexed { idx, sheet ->
-        val allRows = buildList {
-          if (sheet.headers.isNotEmpty()) add(sheet.headers to true)
-          sheet.rows.forEach { add(it to false) }
-        }
-        val xml = buildString {
-          append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
-          append("""<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>""")
-          allRows.forEachIndexed { rowIdx, (cells, isHeader) ->
-            val rNum = rowIdx + 1
-            append("""<row r="$rNum">""")
-            cells.forEachIndexed { colIdx, rawCell ->
-              val ref = "${columnIndexToLetters(colIdx)}$rNum"
-              val styleAttr = if (isHeader) """ s="1"""" else ""
-              val safeRaw = if (rawCell.trimStart().startsWith("=")) "'$rawCell" else rawCell
-              if (!isHeader && shouldWriteAsNumericCell(safeRaw)) {
-                append("""<c r="$ref" t="n"><v>${safeRaw.trim()}</v></c>""")
-              } else {
-                append("""<c r="$ref" t="inlineStr"$styleAttr><is><t xml:space="preserve">${xmlEscape(safeRaw)}</t></is></c>""")
-              }
-            }
-            append("""</row>""")
-          }
-          append("""</sheetData></worksheet>""")
-        }
-        putZipXml(zip, "xl/worksheets/sheet${idx + 1}.xml", xml)
-      }
-    }
-    return baos.toByteArray()
-  }
-
-  private fun putZipXml(zip: ZipOutputStream, entryName: String, content: String) {
-    zip.putNextEntry(ZipEntry(entryName))
-    zip.write(content.toByteArray(StandardCharsets.UTF_8))
-    zip.closeEntry()
-  }
-}
-
 @Singleton
 class WorkspaceFileManager @Inject constructor(
   @ApplicationContext private val context: Context,
@@ -310,7 +54,6 @@ class WorkspaceFileManager @Inject constructor(
     if (canonicalDirect != null && canonicalDirect.startsWith(canonicalRoot + File.separator) && direct.isFile) {
       return direct
     }
-    // Search matching relative path or file name inside conversation workspace
     return dir.walkTopDown()
       .filter { it.isFile }
       .firstOrNull { f ->
@@ -351,6 +94,11 @@ class WorkspaceFileManager @Inject constructor(
           withBom.toByteArray(StandardCharsets.UTF_8)
         }
       }
+      "docx" -> WorkspaceFilePolicy.buildDocxBytes(
+        title = name.substringBeforeLast('.').ifBlank { "Tài liệu MailAI" },
+        body = textContent.orEmpty(),
+        sheets = sheets,
+      )
       "pdf" -> buildPdfBytes(name.substringBeforeLast('.').ifBlank { "Tài liệu MailAI" }, textContent.orEmpty())
       else -> textContent.orEmpty().toByteArray(StandardCharsets.UTF_8)
     }
@@ -559,9 +307,7 @@ class WorkspaceFileManager @Inject constructor(
   private fun parseMarkdownOrTextToSheet(text: String): List<XlsxSheetInput> {
     val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("|---") }
     if (lines.any { it.contains('|') }) {
-      val parsed = lines.map { line ->
-        line.trim('|').split('|').map { it.trim() }
-      }
+      val parsed = lines.map { line -> line.trim('|').split('|').map { it.trim() } }
       val headers = parsed.firstOrNull().orEmpty()
       val rows = if (parsed.size > 1) parsed.drop(1) else emptyList()
       return listOf(XlsxSheetInput("Sheet1", headers, rows))

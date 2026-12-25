@@ -28,6 +28,7 @@ dependencies {
   api(project(":feature:inbox:api"))
   implementation(project(":feature:auth:api"))
   implementation(project(":feature:assistant:api"))
+  implementation(project(":feature:thread:api"))
   implementation(project(":core:designsystem"))
   implementation(project(":core:database"))
   implementation(project(":core:network"))
@@ -36,4 +37,6 @@ dependencies {
   implementation(libs.androidx.hilt.navigation.compose)
   implementation(libs.hilt.android)
   ksp(libs.hilt.compiler)
+
+  testImplementation(libs.junit)
 }

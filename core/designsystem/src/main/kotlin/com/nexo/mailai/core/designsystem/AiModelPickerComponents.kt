@@ -50,17 +50,126 @@ import com.nexo.mailai.core.model.AiProviderId
 
 const val KILO_AUTO_FREE_MODEL_ID = "kilo-auto/free"
 
+val GEMINI_UI_MODELS: List<AiModelInfo> = listOf(
+  AiModelInfo(
+    id = "gemini-4-hydrogen",
+    displayName = "Gemini 4 Hydrogen",
+    provider = AiProviderId.GEMINI,
+    supportsTools = true,
+    isFree = true,
+    description = "Mặc định · Cân bằng tốc độ và suy luận",
+  ),
+  AiModelInfo(
+    id = "gemini-helium",
+    displayName = "Gemini Helium",
+    provider = AiProviderId.GEMINI,
+    supportsTools = true,
+    isFree = true,
+    description = "Mới · Nhanh, hỗ trợ Thinking Minimal/Low",
+  ),
+  AiModelInfo(
+    id = "gemini-auto",
+    displayName = "Gemini Tự động",
+    provider = AiProviderId.GEMINI,
+    supportsTools = true,
+    isFree = true,
+    description = "Tự chọn Flash-Lite cho việc nhanh, Hydrogen cho tác vụ sâu",
+  ),
+  AiModelInfo(
+    id = "gemini-3.5-flash-lite",
+    displayName = "Gemini 3.5 Flash-Lite",
+    provider = AiProviderId.GEMINI,
+    supportsTools = true,
+    isFree = true,
+    description = "Siêu nhanh · Tự động dự phòng khi quá tải",
+  ),
+)
+
 /** Single formatter used by both Chat top pill and Settings model button. */
 fun formatAiModelLabel(
   provider: AiProviderId,
   kiloModelId: String,
   kiloModels: List<AiModelInfo>,
   maxLength: Int = 28,
+  geminiModelId: String = "gemini-4-hydrogen",
 ): String {
-  if (provider != AiProviderId.KILO_FREE) return "Gemini"
+  if (provider != AiProviderId.KILO_FREE) {
+    val label = when (geminiModelId) {
+      "gemini-helium" -> "Gemini Helium"
+      "gemini-auto" -> "Gemini Tự động"
+      "gemini-3.5-flash-lite" -> "Gemini 3.5 Flash-Lite"
+      else -> "Gemini 4 Hydrogen"
+    }
+    return label.take(maxLength)
+  }
   val matched = kiloModels.firstOrNull { it.id == kiloModelId }?.displayName
   val fallback = kiloModelId.substringAfterLast('/').substringBefore(':').ifBlank { "Kilo Free" }
   return (matched ?: fallback).take(maxLength)
+}
+
+fun LazyListScope.geminiModelPickerItems(
+  selectedModelId: String,
+  onSelectModel: (String) -> Unit,
+) {
+  val normalizedSelected = if (GEMINI_UI_MODELS.any { it.id == selectedModelId }) selectedModelId else "gemini-4-hydrogen"
+  item(key = "gemini_picker_header") {
+    Spacer(Modifier.height(4.dp))
+    Text(
+      text = "Mô hình Gemini (App Check)",
+      style = MaterialTheme.typography.labelMedium,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+  }
+  items(GEMINI_UI_MODELS, key = { it.id }) { m ->
+    val selected = normalizedSelected == m.id
+    Surface(
+      shape = RoundedCornerShape(12.dp),
+      color = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f) else MaterialTheme.colorScheme.surfaceContainerLow,
+      border = if (selected) {
+        BorderStroke(MailAiChatShapes.HairlineWidth, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+      } else null,
+      onClick = { onSelectModel(m.id) },
+      modifier = Modifier.fillMaxWidth(),
+    ) {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+      ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+              text = m.displayName,
+              style = MaterialTheme.typography.bodyMedium,
+              color = MaterialTheme.colorScheme.onSurface,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+            if (m.id == "gemini-4-hydrogen") {
+              AiModelBadge("Mặc định", MaterialTheme.colorScheme.primary)
+            } else if (m.id == "gemini-helium") {
+              AiModelBadge("Mới · Free", MailAiPalette.SuccessMint)
+            }
+          }
+          Text(
+            text = m.description,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+        if (selected) {
+          Spacer(Modifier.width(8.dp))
+          Icon(
+            Icons.Outlined.Check,
+            contentDescription = "Đang chọn",
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(18.dp),
+          )
+        }
+      }
+    }
+  }
 }
 
 /** Shared filter for Kilo Free model search in both Chat and Settings. */

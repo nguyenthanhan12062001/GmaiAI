@@ -7,6 +7,7 @@ import com.nexo.mailai.core.model.AiModelInfo
 import com.nexo.mailai.core.model.AiPersona
 import com.nexo.mailai.core.model.AiProviderId
 import com.nexo.mailai.core.model.ChatMessage
+import com.nexo.mailai.core.model.GeminiThinkingMode
 import com.nexo.mailai.core.model.MessageRole
 import com.nexo.mailai.core.model.SearchDepth
 import kotlinx.coroutines.flow.Flow
@@ -79,6 +80,7 @@ data class LlmRequest(
   val maxOutputTokens: Int = 8192,
   val cacheKey: String? = null,
   val disableThinking: Boolean = false,
+  val thinkingLevel: GeminiThinkingMode = GeminiThinkingMode.AUTO,
 )
 
 data class LlmUsage(
@@ -133,6 +135,7 @@ object HarnessEnvironmentPrompt {
     customResponseStyle: String = "",
     includeToolList: Boolean = false,
     deferredToolsIndex: String = "",
+    skillsIndex: String = "",
     memoryOverflowCount: Int = 0,
   ): String = buildString {
     appendLine("You are MailAI, an Android Gmail & research assistant.")
@@ -163,6 +166,10 @@ object HarnessEnvironmentPrompt {
     if (deferredToolsIndex.isNotBlank()) {
       appendLine()
       appendLine(deferredToolsIndex)
+    }
+    if (skillsIndex.isNotBlank()) {
+      appendLine()
+      appendLine(skillsIndex)
     }
     if (webSearchNote.isNotBlank() || searchDepth != SearchDepth.OFF) {
       appendLine()
@@ -199,6 +206,7 @@ object HarnessEnvironmentPrompt {
       DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm z (EEEE)", Locale.getDefault()),
     ),
     routingHintSection: String = "",
+    contactProfilesSection: String = "",
   ): String = buildString {
     appendLine("[Live Turn Context]")
     appendLine("Current date & time: $currentDateIso")
@@ -218,6 +226,10 @@ object HarnessEnvironmentPrompt {
     if (routingHintSection.isNotBlank()) {
       appendLine()
       appendLine(routingHintSection)
+    }
+    if (contactProfilesSection.isNotBlank()) {
+      appendLine()
+      appendLine(contactProfilesSection)
     }
     if (!attachedThreadContext.isNullOrBlank()) {
       appendLine()

@@ -174,7 +174,7 @@ object MailSafetyRules {
     return out.trim()
   }
 
-  /** Parses raw provider error strings (including Kilo Free HTTP 404 JSON) into clean Vietnamese messages. */
+  /** Parses raw provider error strings (Gemini / Firebase AI Logic & Kilo Free) into clean Vietnamese messages. */
   fun formatAiError(
     rawTitle: String?,
     rawMessage: String?,
@@ -186,39 +186,132 @@ object MailSafetyRules {
     val isKilo = providerLabel?.contains("Kilo", ignoreCase = true) == true ||
       "kilo" in lower || "provider returned error" in lower || "function '" in lower
 
+    val isAppCheckOrForbidden = !isKilo && (
+      "app check" in lower ||
+        "attestation" in lower ||
+        "servicedisabled" in lower ||
+        "service_disabled" in lower ||
+        "api not configured" in lower ||
+        "permission_denied" in lower ||
+        Regex("\\b403\\b").containsMatchIn(lower)
+      )
+    val isThoughtSignatureError = "thought_signature" in lower || "thought signature" in lower
+    val isBadRequest = Regex("\\b400\\b").containsMatchIn(lower) ||
+      "invalid_argument" in lower ||
+      "bad request" in lower
+    val isNotFound = "\"code\":404" in lower ||
+      "status\":404" in lower ||
+      "not found" in lower ||
+      "is not supported" in lower ||
+      Regex("\\b404\\b").containsMatchIn(lower)
+    val isRateLimit = "\"code\":429" in lower ||
+      Regex("\\b429\\b").containsMatchIn(lower) ||
+      "rate limit" in lower ||
+      "too many requests" in lower ||
+      "resource exhausted" in lower ||
+      "resource_exhausted" in lower ||
+      "quota" in lower
+    val isOverloaded = "\"code\":503" in lower ||
+      "\"code\":502" in lower ||
+      "\"code\":504" in lower ||
+      Regex("\\b(?:502|503|504)\\b").containsMatchIn(lower) ||
+      "overloaded" in lower ||
+      "high demand" in lower ||
+      "unavailable" in lower
+    val isTimeout = "timeout" in lower ||
+      "timed out" in lower ||
+      "deadline exceeded" in lower ||
+      ("quá " in lower && "s" in lower && ("phản hồi" in lower || "suy luận" in lower || "treo" in lower))
+    val isSafetyStopped = "bộ lọc an toàn" in lower ||
+      "recitation" in lower ||
+      "blocklist" in lower ||
+      "prohibited_content" in lower ||
+      "dừng phản hồi" in lower
+
     return when {
       isQuotaExhausted -> FormattedAiError(
         title = "Đã chạm giới hạn lượt gọi AI",
-        message = "Hệ thống đã hết hạn mức tạm thời. Hãy thử lại sau ít phút hoặc chuyển sang nhà cung cấp khác.",
-        suggestKiloAuto = false,
+        message = if (isKilo) {
+          "Hệ thống đã hết hạn mức tạm thời. Hãy thử lại sau ít phút hoặc chuyển sang Gemini."
+        } else {
+          "Gemini tạm hết hạn mức miễn phí. Hãy thử lại sau ít phút hoặc chuyển sang Kilo Auto (Free)."
+        },
+        suggestKiloAuto = !isKilo,
         suggestGemini = isKilo,
         isRetryable = true,
       )
-      ("\"code\":404" in lower || "not found for account" in lower || "status\":404" in lower) && isKilo -> FormattedAiError(
+      isAppCheckOrForbidden -> FormattedAiError(
+        title = "Gemini chưa được xác thực (403 / App Check)",
+        message = "Phiên xác thực Firebase App Check hoặc dịch vụ Gemini chưa sẵn sàng trên thiết bị. Hãy mở lại ứng dụng hoặc chuyển tạm sang Kilo Auto (Free).",
+        suggestKiloAuto = true,
+        suggestGemini = false,
+        isRetryable = true,
+      )
+      isNotFound && isKilo -> FormattedAiError(
         title = "Mô hình Kilo tạm không khả dụng (404)",
         message = "Máy chủ Kilo Free đã gỡ hoặc tạm ngừng định tuyến mô hình này. Bạn có thể chuyển nhanh sang Kilo Auto (Free) hoặc Gemini.",
         suggestKiloAuto = true,
         suggestGemini = true,
         isRetryable = false,
       )
-      "\"code\":429" in lower || "rate limit" in lower || "too many requests" in lower -> FormattedAiError(
+      isNotFound && !isKilo -> FormattedAiError(
+        title = "Mô hình Gemini tạm không khả dụng (404)",
+        message = "Dự án Firebase hiện tại chưa bật mô hình này (ví dụ Gemini Helium đang mở dần theo vùng/dự án). Hãy chuyển sang Gemini 4 Hydrogen, Gemini 3.5 Flash-Lite hoặc Kilo Auto (Free).",
+        suggestKiloAuto = true,
+        suggestGemini = false,
+        isRetryable = false,
+      )
+      isThoughtSignatureError -> FormattedAiError(
+        title = "Chuỗi gọi công cụ bị lệch chữ ký suy luận",
+        message = "Phản hồi bị gián đoạn khi chuyển đổi mô hình giữa các bước gọi công cụ. Hãy bấm Thử lại hoặc mở hội thoại mới để tiếp tục.",
+        suggestKiloAuto = !isKilo,
+        suggestGemini = isKilo,
+        isRetryable = true,
+      )
+      isBadRequest -> FormattedAiError(
+        title = "Yêu cầu AI chưa hợp lệ (400)",
+        message = "Tham số hoặc chuỗi lượt hội thoại chưa được mô hình chấp nhận (thường gặp nếu lịch sử có lượt Assistant ở cuối hoặc công cụ chưa tương thích). Hãy thử tạo hội thoại mới, đổi sang Gemini 4 Hydrogen hoặc Kilo Auto (Free).",
+        suggestKiloAuto = !isKilo,
+        suggestGemini = isKilo,
+        isRetryable = true,
+      )
+      isRateLimit -> FormattedAiError(
         title = "Gửi yêu cầu quá nhanh (429)",
-        message = "Mô hình đang bận hoặc giới hạn tốc độ. Chờ vài giây rồi thử lại hoặc chuyển sang Gemini.",
-        suggestKiloAuto = isKilo,
+        message = if (isKilo) {
+          "Mô hình đang bận hoặc giới hạn tốc độ. Chờ vài giây rồi thử lại hoặc chuyển sang Gemini."
+        } else {
+          "Gemini đang nhận quá nhiều yêu cầu. Chờ vài giây rồi thử lại hoặc chuyển sang Kilo Auto (Free)."
+        },
+        suggestKiloAuto = true,
         suggestGemini = isKilo,
         isRetryable = true,
       )
-      "\"code\":503" in lower || "\"code\":502" in lower || "overloaded" in lower || "unavailable" in lower -> FormattedAiError(
+      isOverloaded -> FormattedAiError(
         title = "Máy chủ AI đang quá tải",
-        message = "Dịch vụ tạm thời gián đoạn. Hãy thử lại sau giây lát hoặc chuyển sang mô hình khác.",
-        suggestKiloAuto = isKilo,
+        message = if (isKilo) {
+          "Dịch vụ tạm thời gián đoạn. Hãy thử lại sau giây lát hoặc chuyển sang Gemini."
+        } else {
+          "Máy chủ Gemini đang quá tải tạm thời. Hãy thử lại sau giây lát hoặc chuyển sang Kilo Auto (Free)."
+        },
+        suggestKiloAuto = true,
         suggestGemini = isKilo,
         isRetryable = true,
       )
-      "timeout" in lower || "timed out" in lower -> FormattedAiError(
+      isTimeout -> FormattedAiError(
         title = "Hết thời gian chờ phản hồi",
-        message = "Mô hình phản hồi quá chậm hoặc mạng không ổn định. Bạn có thể thử lại hoặc chuyển sang Gemini.",
-        suggestKiloAuto = isKilo,
+        message = if (isKilo) {
+          "Mô hình phản hồi quá chậm hoặc mạng không ổn định. Bạn có thể thử lại hoặc chuyển sang Gemini."
+        } else {
+          "Gemini phản hồi quá chậm hoặc đang suy luận lâu. Bạn có thể thử lại hoặc chuyển sang Kilo Auto (Free)."
+        },
+        suggestKiloAuto = true,
+        suggestGemini = isKilo,
+        isRetryable = true,
+      )
+      isSafetyStopped -> FormattedAiError(
+        title = "Phản hồi bị tạm dừng",
+        message = msg.ifBlank { "Mô hình đã tạm dừng phản hồi theo chính sách an toàn. Hãy diễn đạt lại câu hỏi hoặc đổi mô hình." },
+        suggestKiloAuto = !isKilo,
         suggestGemini = isKilo,
         isRetryable = true,
       )
@@ -226,6 +319,7 @@ object MailSafetyRules {
         title = "Lỗi đồng bộ luồng phản hồi",
         message = "Phản hồi bị gián đoạn giữa chừng. Hãy bấm Thử lại để gửi yêu cầu mới.",
         suggestGemini = isKilo,
+        suggestKiloAuto = !isKilo,
         isRetryable = true,
       )
       else -> FormattedAiError(
@@ -235,7 +329,7 @@ object MailSafetyRules {
         } else {
           msg.ifBlank { "Không thể nhận phản hồi từ AI. Vui lòng thử lại." }
         },
-        suggestKiloAuto = isKilo,
+        suggestKiloAuto = true,
         suggestGemini = isKilo,
         isRetryable = true,
       )

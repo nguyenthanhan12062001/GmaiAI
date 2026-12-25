@@ -365,7 +365,111 @@ data class MailMergeRowEntity(
   val rowIndex: Int,
   val recipientEmail: String,
   val rowDataJson: String,
-  val status: String, // "pending" | "sending" | "sent" | "failed" | "skipped"
+  val status: String, // "pending" | "sending" | "sent" | "failed" | "skipped" | "cancelled"
   val error: String? = null,
   val sentAtMs: Long = 0L,
+)
+
+@Entity(
+  tableName = "user_skills",
+  primaryKeys = ["accountId", "name"],
+  indices = [Index(value = ["accountId", "updatedAtMs"])],
+)
+data class UserSkillEntity(
+  val accountId: String,
+  val name: String,
+  val summary: String,
+  val instructions: String,
+  val updatedAtMs: Long,
+)
+
+@Entity(
+  tableName = "contact_profiles",
+  primaryKeys = ["accountId", "email"],
+  indices = [Index(value = ["accountId", "updatedAtMs"])],
+)
+data class ContactProfileEntity(
+  val accountId: String,
+  val email: String,
+  val displayName: String = "",
+  val role: String = "",
+  val salutation: String = "",
+  val language: String = "vi",
+  val tone: String = "",
+  val notes: String = "",
+  val updatedAtMs: Long,
+)
+
+@Entity(
+  tableName = "draft_edit_patterns",
+  primaryKeys = ["accountId", "patternKey"],
+)
+data class DraftEditPatternEntity(
+  val accountId: String,
+  val patternKey: String,
+  val labelVi: String,
+  val count: Int = 0,
+  val status: String = "tracking", // "tracking" | "suggested" | "accepted" | "dismissed"
+  val updatedAtMs: Long,
+)
+
+@Entity(
+  tableName = "recurring_tasks",
+  indices = [Index(value = ["accountId", "enabled", "nextRunAtMs"])],
+)
+data class RecurringTaskEntity(
+  @PrimaryKey val id: String,
+  val accountId: String,
+  val title: String,
+  val prompt: String,
+  val intervalDays: Int = 7,
+  val hourOfDay: Int = 9,
+  val enabled: Boolean = true,
+  val lastRunAtMs: Long = 0L,
+  val nextRunAtMs: Long = 0L,
+  val createdAtMs: Long,
+)
+
+@Entity(
+  tableName = "attachment_save_rules",
+  indices = [Index(value = ["accountId", "enabled"])],
+)
+data class AttachmentSaveRuleEntity(
+  @PrimaryKey val id: String,
+  val accountId: String,
+  val name: String,
+  val senderContains: String,
+  val folderName: String,
+  val fileExtFilter: String = "",
+  val enabled: Boolean = true,
+  val savedKeysJson: String = "[]",
+  val createdAtMs: Long,
+)
+
+@Entity(
+  tableName = "mcp_servers",
+  indices = [Index(value = ["accountId", "enabled"])],
+)
+data class McpServerEntity(
+  @PrimaryKey val id: String,
+  val accountId: String,
+  val name: String,
+  val endpointUrl: String,
+  val enabled: Boolean = true,
+  val createdAtMs: Long,
+)
+
+@Entity(
+  tableName = "email_embeddings",
+  primaryKeys = ["accountId", "threadId"],
+  indices = [Index(value = ["accountId", "updatedAtMs"])],
+)
+data class EmailEmbeddingEntity(
+  val accountId: String,
+  val threadId: String,
+  val subject: String,
+  val senderName: String,
+  val snippet: String,
+  val vectorJson: String,
+  val updatedAtMs: Long,
 )

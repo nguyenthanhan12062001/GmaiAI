@@ -5,8 +5,10 @@ import com.nexo.mailai.core.model.AiModelInfo
 import com.nexo.mailai.core.model.AiProviderId
 import com.nexo.mailai.core.model.ChatConversation
 import com.nexo.mailai.core.model.ChatMessage
+import com.nexo.mailai.core.model.ContactRadarReport
 import com.nexo.mailai.core.model.MailThreadSummary
 import com.nexo.mailai.core.model.PhishingAssessment
+import com.nexo.mailai.core.model.PlaybookCompilationDraft
 import com.nexo.mailai.core.model.PreSendCheckResult
 import com.nexo.mailai.core.model.SearchDepth
 import com.nexo.mailai.core.model.SearchKeyCheckResult
@@ -14,6 +16,8 @@ import com.nexo.mailai.core.model.SearchKeyPool
 import com.nexo.mailai.core.model.SmartCardData
 import com.nexo.mailai.core.model.SmartReplySuggestion
 import com.nexo.mailai.core.model.ThreadDetail
+import com.nexo.mailai.core.model.TriageThreadCardItem
+import com.nexo.mailai.core.model.VisionAnalysisResult
 import com.nexo.mailai.core.model.WebSearchProviderInfo
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.Serializable
@@ -51,6 +55,31 @@ interface AiTextHelper {
   suspend fun translateToVietnamese(text: String, provider: AiProviderId, kiloModelId: String): Result<String>
   suspend fun translateSearchQuery(naturalQuery: String, provider: AiProviderId, kiloModelId: String): Result<String>
   suspend fun generateDailyBriefing(threads: List<MailThreadSummary>, provider: AiProviderId, kiloModelId: String): Result<String>
+  suspend fun generateTriageCards(
+    threads: List<MailThreadSummary>,
+    provider: AiProviderId,
+    kiloModelId: String,
+  ): Result<List<TriageThreadCardItem>>
+  suspend fun compilePlaybookRule(
+    instruction: String,
+    availableLabels: List<String>,
+    provider: AiProviderId,
+    kiloModelId: String,
+  ): Result<PlaybookCompilationDraft>
+  suspend fun synthesizeProjectRadar(
+    targetQuery: String,
+    threadSnippets: List<String>,
+    provider: AiProviderId,
+    kiloModelId: String,
+  ): Result<ContactRadarReport>
+  suspend fun analyzeVisionImage(
+    imageBytes: ByteArray,
+    mimeType: String,
+    mode: String,
+    customPrompt: String,
+    provider: AiProviderId,
+    kiloModelId: String,
+  ): Result<VisionAnalysisResult>
 }
 
 /** Exposes Web Search provider configuration, key pools, and live key verification via :api. */

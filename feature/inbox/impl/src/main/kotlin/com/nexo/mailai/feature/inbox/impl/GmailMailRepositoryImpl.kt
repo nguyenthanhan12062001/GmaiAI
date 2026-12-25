@@ -192,6 +192,10 @@ class GmailMailRepositoryImpl @Inject constructor(
               runCatching { modifyLabels(accountId, s.threadId, addLabelIds = listOf(labelId), removeLabelIds = emptyList()) }
             }
           }
+          LocalRuleAction.MARK_IMPORTANT -> if (!s.isImportant) {
+            runCatching { modifyLabels(accountId, s.threadId, addLabelIds = listOf("IMPORTANT"), removeLabelIds = emptyList()) }
+          }
+          LocalRuleAction.TRASH -> runCatching { trashThread(accountId, s.threadId) }
           null -> Unit
         }
       }

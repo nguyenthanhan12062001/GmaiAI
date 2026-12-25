@@ -6,17 +6,14 @@ import com.nexo.mailai.core.common.formatMailTimestamp
 import com.nexo.mailai.core.common.safeId
 import com.nexo.mailai.core.database.AccountDao
 import com.nexo.mailai.core.database.IndexedAttachmentDao
-import com.nexo.mailai.core.database.IndexedAttachmentEntity
 import com.nexo.mailai.core.database.MailDao
 import com.nexo.mailai.core.database.TrackedRecordDao
 import com.nexo.mailai.core.database.TrackedRecordEntity
-import com.nexo.mailai.core.model.ActionTier
 import com.nexo.mailai.core.model.AiArtifact
 import com.nexo.mailai.core.model.CalendarProposalMeta
 import com.nexo.mailai.core.model.ComposeDraft
 import com.nexo.mailai.core.model.EmailCitation
 import com.nexo.mailai.core.model.MailFolder
-import com.nexo.mailai.core.model.PendingAction
 import com.nexo.mailai.core.model.TriageDeckMeta
 import com.nexo.mailai.core.model.TriageThreadCardItem
 import com.nexo.mailai.core.network.WaitReplyScheduler
@@ -27,17 +24,11 @@ import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.buildJsonArray
-import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.put
-import java.math.BigDecimal
 import java.util.Locale
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -47,175 +38,24 @@ import javax.inject.Singleton
  */
 @Singleton
 class GmailWorkflowTools @Inject constructor(
-  private val mailRepository: MailRepository,
-  private val threadRepository: ThreadRepository,
+  internal val mailRepository: MailRepository,
+  internal val threadRepository: ThreadRepository,
   private val composeRepository: ComposeRepository,
-  private val mailDao: MailDao,
-  private val accountDao: AccountDao,
+  internal val mailDao: MailDao,
+  internal val accountDao: AccountDao,
   private val trackedRecordDao: TrackedRecordDao,
-  private val indexedAttachmentDao: IndexedAttachmentDao,
-  private val assistantRepository: AssistantRepositoryImpl,
+  internal val indexedAttachmentDao: IndexedAttachmentDao,
+  internal val assistantRepository: AssistantRepositoryImpl,
   private val workspace: WorkspaceFileManager,
   private val waitReplyScheduler: WaitReplyScheduler,
   private val chartAndContextTools: ChartAndContextTools,
   private val json: Json,
 ) {
 
-  fun schemas(): List<ToolSchema> = listOf(
-    ToolSchema(
-      name = "commitment_scan",
-      description = "Scan sent & inbox threads for commitments/promises, auto-close replied items, and list open ledger.",
-      tier = ActionTier.READ_ONLY,
-      parametersJson = buildJsonObject {
-        put("type", "object")
-        put("properties", buildJsonObject {
-          put("scanMail", buildJsonObject { put("type", "boolean"); put("description", "Refresh from recent sent/inbox threads (default true).") })
-          put("limit", buildJsonObject { put("type", "integer"); put("description", "Max threads per folder (default 8).") })
-        })
-      },
-    ),
-    ToolSchema(
-      name = "commitment_update",
-      description = "Add a manual commitment/promise or mark an existing commitment id as done/dismissed.",
-      tier = ActionTier.LIGHT_WRITE,
-      isReadOnly = false,
-      parametersJson = buildJsonObject {
-        put("type", "object")
-        put("properties", buildJsonObject {
-          put("id", buildJsonObject { put("type", "string") })
-          put("status", buildJsonObject { put("type", "string"); put("description", "open|done|dismissed") })
-          put("title", buildJsonObject { put("type", "string") })
-          put("counterparty", buildJsonObject { put("type", "string") })
-          put("threadId", buildJsonObject { put("type", "string") })
-          put("dueIso", buildJsonObject { put("type", "string") })
-        })
-      },
-    ),
-    ToolSchema(
-      name = "morning_triage",
-      description = "Build interactive morning triage cards for unread inbox threads (summary, priority, quick reply/archive).",
-      tier = ActionTier.READ_ONLY,
-      parametersJson = buildJsonObject {
-        put("type", "object")
-        put("properties", buildJsonObject {
-          put("limit", buildJsonObject { put("type", "integer"); put("description", "Max unread threads, default 6, max 10.") })
-        })
-      },
-    ),
-    ToolSchema(
-      name = "expense_ledger",
-      description = "Scan invoice/bill emails, persist local expense ledger, compute exact BigDecimal totals & optional CSV.",
-      tier = ActionTier.READ_ONLY,
-      parametersJson = buildJsonObject {
-        put("type", "object")
-        put("properties", buildJsonObject {
-          put("scanMail", buildJsonObject { put("type", "boolean"); put("description", "Scan recent invoice emails (default true).") })
-          put("exportCsv", buildJsonObject { put("type", "boolean"); put("description", "Generate downloadable CSV in workspace.") })
-        })
-      },
-    ),
-    ToolSchema(
-      name = "propose_meeting_slots",
-      description = "Create a reply draft proposing candidate meeting time slots plus a 1-tap Calendar card.",
-      tier = ActionTier.LIGHT_WRITE,
-      isReadOnly = false,
-      parametersJson = buildJsonObject {
-        put("type", "object")
-        put("properties", buildJsonObject {
-          put("to", buildJsonObject { put("type", "string") })
-          put("subject", buildJsonObject { put("type", "string") })
-          put("title", buildJsonObject { put("type", "string") })
-          put("slots", buildJsonObject { put("type", "array"); put("items", buildJsonObject { put("type", "string") }) })
-          put("primaryStartIso", buildJsonObject { put("type", "string") })
-          put("location", buildJsonObject { put("type", "string") })
-          put("replyToThreadId", buildJsonObject { put("type", "string") })
-        })
-        put("required", buildJsonArray { add(JsonPrimitive("to")); add(JsonPrimitive("slots")) })
-      },
-    ),
-    ToolSchema(
-      name = "watch_thread_reply",
-      description = "Watch a thread and notify at due time ONLY if the counterparty still has not replied.",
-      tier = ActionTier.LIGHT_WRITE,
-      isReadOnly = false,
-      parametersJson = buildJsonObject {
-        put("type", "object")
-        put("properties", buildJsonObject {
-          put("threadId", buildJsonObject { put("type", "string") })
-          put("delayHours", buildJsonObject { put("type", "integer"); put("description", "Hours before checking reply, default 72.") })
-          put("note", buildJsonObject { put("type", "string") })
-        })
-        put("required", buildJsonArray { add(JsonPrimitive("threadId")) })
-      },
-    ),
-    ToolSchema(
-      name = "sender_cleanup_report",
-      description = "Rank top high-volume unread senders from Inbox/Promotions with List-Unsubscribe status for cleanup.",
-      tier = ActionTier.READ_ONLY,
-      parametersJson = buildJsonObject {
-        put("type", "object")
-        put("properties", buildJsonObject {
-          put("limit", buildJsonObject { put("type", "integer"); put("description", "Top N senders, default 10.") })
-        })
-      },
-    ),
-    ToolSchema(
-      name = "analyze_writing_style",
-      description = "Extract user's personal writing style from sent emails and ask confirmation before saving to Memory.",
-      tier = ActionTier.LIGHT_WRITE,
-      isReadOnly = false,
-      parametersJson = buildJsonObject {
-        put("type", "object")
-        put("properties", buildJsonObject {
-          put("saveToMemory", buildJsonObject { put("type", "boolean"); put("description", "Request approval card to save style to Memory.") })
-          put("customStyleSummary", buildJsonObject { put("type", "string"); put("description", "Edited style summary when user approves.") })
-        })
-      },
-    ),
-    ToolSchema(
-      name = "index_attachments",
-      description = "Extract & index text from recent Gmail email attachments (PDF/DOCX/XLSX/TXT) into local search table.",
-      tier = ActionTier.LIGHT_WRITE,
-      isReadOnly = false,
-      parametersJson = buildJsonObject {
-        put("type", "object")
-        put("properties", buildJsonObject {
-          put("query", buildJsonObject { put("type", "string"); put("description", "Gmail query, default has:attachment.") })
-          put("maxThreads", buildJsonObject { put("type", "integer"); put("description", "1..15, default 8.") })
-        })
-      },
-    ),
-    ToolSchema(
-      name = "search_attachments",
-      description = "Full-text search inside locally indexed email attachments (auto-indexes latest attachments if empty).",
-      tier = ActionTier.READ_ONLY,
-      parametersJson = buildJsonObject {
-        put("type", "object")
-        put("properties", buildJsonObject {
-          put("query", buildJsonObject { put("type", "string") })
-          put("autoIndexIfEmpty", buildJsonObject { put("type", "boolean") })
-        })
-        put("required", buildJsonArray { add(JsonPrimitive("query")) })
-      },
-    ),
-  )
+  fun schemas(): List<ToolSchema> = GmailWorkflowSchemas.schemas()
 
-  fun friendlyTitle(toolName: String, argsJson: String): String? {
-    val obj = runCatching { json.parseToJsonElement(argsJson).jsonObject }.getOrNull()
-    return when (toolName) {
-      "commitment_scan" -> "Kiểm tra sổ cam kết & việc đang chờ"
-      "commitment_update" -> "Cập nhật cam kết"
-      "morning_triage" -> "Phân loại nhanh hộp thư cần xử lý"
-      "expense_ledger" -> "Tổng hợp sổ chi tiêu & hóa đơn từ email"
-      "propose_meeting_slots" -> "Soạn đề xuất khung giờ họp"
-      "watch_thread_reply" -> "Theo dõi phản hồi chuỗi thư"
-      "sender_cleanup_report" -> "Thống kê người gửi làm đầy hộp thư"
-      "analyze_writing_style" -> "Phân tích văn phong từ thư đã gửi"
-      "index_attachments" -> "Lập chỉ mục văn bản tệp đính kèm"
-      "search_attachments" -> "Tìm trong tệp đính kèm: \"${obj?.str("query").orEmpty().take(24)}\""
-      else -> null
-    }
-  }
+  fun friendlyTitle(toolName: String, argsJson: String): String? =
+    GmailWorkflowSchemas.friendlyTitle(toolName, argsJson, json)
 
   suspend fun execute(
     accountId: String,
@@ -244,7 +84,6 @@ class GmailWorkflowTools @Inject constructor(
     val now = System.currentTimeMillis()
     var autoClosed = 0
 
-    // Auto-close existing open commitments if counterparty replied after creation
     val existingOpen = trackedRecordDao.getOpenByType(accountId, "commitment")
     for (rec in existingOpen) {
       if (rec.threadId.isBlank()) continue
@@ -439,7 +278,6 @@ class GmailWorkflowTools @Inject constructor(
       return ToolExecutionResult("Chưa tìm thấy hóa đơn/khoản chi tiêu có số tiền rõ ràng trong email.", "0 hóa đơn")
     }
 
-    // Deterministic BigDecimal totals computed strictly by code
     val totalsByCur = GmailWorkflowParsers.sumExpensesByCurrency(rows.map { it.amount to it.currency })
     val totalStr = totalsByCur.entries.joinToString(" | ") { (cur, sum) ->
       if (cur == "VND") "%,d VND".format(Locale.US, sum.toLong()) else "${sum.toPlainString()} $cur"
@@ -583,172 +421,7 @@ class GmailWorkflowTools @Inject constructor(
     )
   }
 
-  private suspend fun runSenderCleanupReport(accountId: String, args: JsonObject): ToolExecutionResult {
-    val limit = (args["limit"]?.jsonPrimitive?.intOrNull ?: 10).coerceIn(1, 20)
-    mailRepository.refreshFolder(accountId, MailFolder.PROMOTIONS)
-    val cached = mailDao.getRecentCachedThreads(accountId, 160).map { e ->
-      com.nexo.mailai.core.model.MailThreadSummary(
-        accountId = e.accountId,
-        threadId = e.threadId,
-        senderName = e.senderName,
-        senderEmail = e.senderEmail,
-        subject = e.subject,
-        snippet = e.snippet,
-        timestampMs = e.timestampMs,
-        isUnread = e.isUnread,
-        isStarred = e.isStarred,
-        isImportant = e.isImportant,
-        hasAttachments = e.hasAttachments,
-        labelIds = emptyList(),
-        messageCount = e.messageCount,
-        avatarColorIndex = e.avatarColorIndex,
-      )
-    }
-    val ranked = GmailWorkflowParsers.rankCleanupSenders(cached, limit)
-    if (ranked.isEmpty()) {
-      return ToolExecutionResult("Chưa có đủ dữ liệu thư đã đồng bộ để thống kê người gửi.", "0 thống kê")
-    }
-    val inner = buildString {
-      appendLine("Top ${ranked.size} người gửi chiếm nhiều thư nhất (từ ${cached.size} thư đã đồng bộ):")
-      ranked.forEachIndexed { idx, s ->
-        appendLine("${idx + 1}. **${s.senderName}** <${s.senderEmail}> — Tổng: ${s.totalThreads}, Chưa đọc: ${s.unreadThreads} | Mẫu: ${s.sampleSubject}")
-      }
-      appendLine("\nGợi ý: Bạn có thể dùng `unsubscribe_candidates` để lấy link hủy đăng ký, `batch_email_action` để lưu trữ hàng loạt, hoặc `rule_suggest` để tự động lọc.")
-    }.trimEnd()
-    val wrapped = UntrustedTagWrapper.wrap("untrusted_email_list", inner)
-    return ToolExecutionResult(wrapped, "Thống kê ${ranked.size} người gửi", wrapped)
-  }
-
-  private suspend fun runAnalyzeWritingStyle(
-    accountId: String,
-    conversationId: String,
-    call: LlmToolCall,
-    args: JsonObject,
-    approved: Boolean,
-  ): ToolExecutionResult {
-    val saveToMemory = args["saveToMemory"]?.jsonPrimitive?.booleanOrNull ?: false
-    val customSummary = args.str("customStyleSummary")?.trim().orEmpty()
-
-    if (approved && customSummary.isNotEmpty()) {
-      assistantRepository.remember(accountId, "Phong cách viết email cá nhân: $customSummary", "style")
-      return ToolExecutionResult("Đã lưu phong cách viết vào Memory để dùng khi soạn nháp.", "Đã lưu văn phong vào Memory")
-    }
-
-    val sentThreads = mailRepository.searchThreads(accountId, "in:sent", 10).getOrDefault(emptyList())
-    val myEmail = accountDao.getAccounts().firstOrNull { it.accountId == accountId }?.email.orEmpty()
-    val sentBodies = mutableListOf<String>()
-    for (t in sentThreads.take(8)) {
-      val detail = threadRepository.getThreadDetail(accountId, t.threadId).getOrNull() ?: continue
-      detail.messages
-        .filter { myEmail.isBlank() || it.fromEmail.equals(myEmail, ignoreCase = true) }
-        .forEach { m ->
-          val txt = m.plainText.ifBlank { EmailTextSanitizer.toCleanPlainText(m.htmlBody.orEmpty(), 1200) }
-          if (txt.isNotBlank()) sentBodies += txt
-        }
-    }
-
-    val profile = GmailWorkflowParsers.analyzeWritingStyleFromSentBodies(sentBodies)
-    val finalText = customSummary.ifBlank { profile.summaryLine }
-
-    if (saveToMemory && !approved && profile.sampleCount > 0) {
-      val payload = buildJsonObject {
-        put("saveToMemory", true)
-        put("customStyleSummary", finalText)
-      }.toString()
-      return ToolExecutionResult(
-        outputForModel = "Đã phân tích ${profile.sampleCount} thư đã gửi. Đang chờ người dùng xem trước và xác nhận lưu vào Memory.",
-        previewForUi = "Chờ duyệt lưu phong cách viết",
-        pendingAction = PendingAction(
-          id = safeId("pa_${call.id}"),
-          conversationId = conversationId,
-          toolCallId = call.id,
-          toolName = call.name,
-          tier = ActionTier.LIGHT_WRITE,
-          title = "Lưu phong cách viết của bạn vào Memory",
-          summary = finalText,
-          payloadJson = payload,
-          createdAtMs = System.currentTimeMillis(),
-        ),
-      )
-    }
-
-    return ToolExecutionResult(
-      "Phân tích ${profile.sampleCount} thư đã gửi:\n$finalText\n(Gọi lại với `saveToMemory=true` nếu bạn muốn lưu vào Memory.)",
-      "Phân tích ${profile.sampleCount} thư đã gửi",
-    )
-  }
-
-  private suspend fun runIndexAttachments(accountId: String, args: JsonObject): ToolExecutionResult {
-    val query = args.str("query")?.takeIf { it.isNotBlank() } ?: "has:attachment"
-    val maxThreads = (args["maxThreads"]?.jsonPrimitive?.intOrNull ?: 8).coerceIn(1, 15)
-    val threads = mailRepository.searchThreads(accountId, query, maxThreads).getOrElse {
-      return err("Lỗi tìm email có đính kèm: ${it.message}")
-    }
-    var indexedCount = 0
-    val toInsert = mutableListOf<IndexedAttachmentEntity>()
-    val now = System.currentTimeMillis()
-
-    for (t in threads) {
-      val detail = threadRepository.getThreadDetail(accountId, t.threadId).getOrNull() ?: continue
-      for (m in detail.messages) {
-        for (att in m.attachments) {
-          if (att.sizeBytes > 8 * 1024 * 1024L) continue
-          val bytes = threadRepository.downloadAttachment(accountId, m.messageId, att.id).getOrNull() ?: continue
-          val text = AttachmentTextExtractor.extract(att.fileName, bytes)
-          if (text.isBlank()) continue
-          toInsert += IndexedAttachmentEntity(
-            id = "${accountId}_${m.messageId}_${att.id}",
-            accountId = accountId,
-            threadId = detail.threadId,
-            messageId = m.messageId,
-            attachmentId = att.id,
-            fileName = att.fileName,
-            senderName = m.fromName.ifBlank { m.fromEmail },
-            subject = detail.subject,
-            extractedText = text.take(24_000),
-            indexedAtMs = now,
-          )
-          indexedCount++
-          if (indexedCount >= 20) break
-        }
-        if (indexedCount >= 20) break
-      }
-      if (indexedCount >= 20) break
-    }
-
-    if (toInsert.isNotEmpty()) indexedAttachmentDao.upsertAll(toInsert)
-    return ToolExecutionResult(
-      "Đã trích & lập chỉ mục $indexedCount tệp đính kèm từ ${threads.size} chuỗi thư vào CSDL cục bộ.",
-      "Đã lập chỉ mục $indexedCount tệp đính kèm",
-    )
-  }
-
-  private suspend fun runSearchAttachments(accountId: String, args: JsonObject): ToolExecutionResult {
-    val query = args.str("query").orEmpty().trim()
-    if (query.isEmpty()) return err("Thiếu từ khóa tìm kiếm trong tệp đính kèm.")
-    val autoIndex = args["autoIndexIfEmpty"]?.jsonPrimitive?.booleanOrNull ?: true
-    if (autoIndex && indexedAttachmentDao.countForAccount(accountId) == 0) {
-      runIndexAttachments(accountId, buildJsonObject { put("maxThreads", 6) })
-    }
-    val escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    val hits = indexedAttachmentDao.search(accountId, escaped, 10)
-    if (hits.isEmpty()) {
-      val total = indexedAttachmentDao.countForAccount(accountId)
-      return ToolExecutionResult(
-        "Không tìm thấy đoạn văn khớp \"$query\" trong $total tệp đính kèm đã lập chỉ mục. Bạn có thể gọi `index_attachments` với truy vấn hẹp hơn.",
-        "0 tệp khớp",
-      )
-    }
-    val citations = hits.take(6).map { EmailCitation(accountId, it.threadId, "${it.subject} (${it.fileName})", it.senderName, it.indexedAtMs) }.distinctBy { it.threadId }
-    val inner = hits.joinToString("\n") { h ->
-      val snippet = GmailWorkflowParsers.extractMatchingSnippet(h.extractedText, query)
-      "- [${h.fileName}] Thư: \"${h.subject}\" (${h.senderName}) | threadId=${h.threadId} | messageId=${h.messageId} attachmentId=${h.attachmentId}\n  Trích đoạn: $snippet"
-    }
-    val wrapped = UntrustedTagWrapper.wrap("untrusted_email_list", inner)
-    return ToolExecutionResult(wrapped, "Tìm thấy ${hits.size} tệp đính kèm khớp", wrapped, citations = citations)
-  }
-
-  private fun err(msg: String) = ToolExecutionResult(msg, msg, isError = true)
-  private fun JsonObject.str(key: String): String? =
+  internal fun err(msg: String) = ToolExecutionResult(msg, msg, isError = true)
+  internal fun JsonObject.str(key: String): String? =
     this[key]?.jsonPrimitive?.contentOrNull?.takeUnless { it == "null" }
 }

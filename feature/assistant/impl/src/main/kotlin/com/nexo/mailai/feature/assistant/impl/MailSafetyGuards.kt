@@ -10,7 +10,7 @@ import kotlin.math.abs
  */
 internal object MailSafetyGuards {
   private val attachmentCueRegex = Regex(
-    """\b(đính kèm|dinh kem|gửi kèm|gui kem|file đính kèm|tệp đính kèm|attached|attachment|enclosed|see attached)\b""",
+    """(?<![\p{L}\p{N}])(đính kèm|dinh kem|gửi kèm|gui kem|file đính kèm|tệp đính kèm|attached|attachment|enclosed|see attached)(?![\p{L}\p{N}])""",
     RegexOption.IGNORE_CASE,
   )
 

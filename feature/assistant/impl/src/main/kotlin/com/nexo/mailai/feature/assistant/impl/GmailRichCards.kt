@@ -68,8 +68,10 @@ import com.nexo.mailai.core.common.formatMailTimestamp
 import com.nexo.mailai.core.designsystem.AiProviderSelectorRow
 import com.nexo.mailai.core.designsystem.MailAiChatShapes
 import com.nexo.mailai.core.designsystem.MailAiPalette
+import com.nexo.mailai.core.model.GeminiThinkingMode
 import com.nexo.mailai.core.designsystem.SenderAvatar
 import com.nexo.mailai.core.designsystem.filterKiloModels
+import com.nexo.mailai.core.designsystem.geminiModelPickerItems
 import com.nexo.mailai.core.designsystem.kiloModelPickerItems
 import com.nexo.mailai.core.model.ActionTier
 import com.nexo.mailai.core.model.AiModelInfo
@@ -79,25 +81,31 @@ import com.nexo.mailai.core.model.ChatConversation
 import com.nexo.mailai.core.model.EmailCitation
 import com.nexo.mailai.core.model.SearchDepth
 
-/** 3-line subtle shimmer skeleton while waiting for first streamed token. */
+/** Compact single-line breathing indicator while waiting for the first streamed token or step. */
 @Composable
 fun ThinkingSkeletonShimmer(modifier: Modifier = Modifier) {
   val transition = rememberInfiniteTransition(label = "thinking_shimmer")
   val alpha by transition.animateFloat(
-    initialValue = 0.25f,
-    targetValue = 0.65f,
-    animationSpec = infiniteRepeatable(tween(750, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+    initialValue = 0.35f,
+    targetValue = 0.9f,
+    animationSpec = infiniteRepeatable(tween(800, easing = FastOutSlowInEasing), RepeatMode.Reverse),
     label = "shimmer_alpha",
   )
-  val barColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha)
-  Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = modifier.fillMaxWidth(0.82f)) {
-    Box(Modifier.fillMaxWidth(0.92f).height(10.dp).clip(RoundedCornerShape(6.dp)).background(barColor))
-    Box(Modifier.fillMaxWidth(0.76f).height(10.dp).clip(RoundedCornerShape(6.dp)).background(barColor))
-    Box(Modifier.fillMaxWidth(0.52f).height(10.dp).clip(RoundedCornerShape(6.dp)).background(barColor))
+  Row(
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(8.dp),
+    modifier = modifier,
+  ) {
+    Box(
+      modifier = Modifier
+        .size(7.dp)
+        .clip(CircleShape)
+        .background(MaterialTheme.colorScheme.primary.copy(alpha = alpha)),
+    )
     Text(
       text = "Đang suy nghĩ…",
-      style = MaterialTheme.typography.labelSmall,
-      color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+      style = MaterialTheme.typography.labelMedium,
+      color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = (alpha + 0.1f).coerceAtMost(1f)),
     )
   }
 }
@@ -329,12 +337,15 @@ fun ModelAndPersonaSheet(
   conversation: ChatConversation?,
   activeProvider: AiProviderId,
   activeKiloModelId: String,
+  activeGeminiModelId: String = GEMINI_PRIMARY_MODEL,
+  geminiThinkingLevel: GeminiThinkingMode = GeminiThinkingMode.AUTO,
   kiloModels: List<AiModelInfo>,
   isLoadingKiloModels: Boolean,
   kiloModelsError: String?,
   searchDepth: SearchDepth,
   onSelectProvider: (AiProviderId) -> Unit,
   onSelectModel: (String) -> Unit,
+  onSelectGeminiThinkingLevel: (GeminiThinkingMode) -> Unit = {},
   onRefreshKiloModels: () -> Unit,
   onSelectPersona: (AiPersona) -> Unit,
   onToggleMemory: (Boolean) -> Unit,
@@ -386,6 +397,55 @@ fun ModelAndPersonaSheet(
             onDismiss()
           },
         )
+      } else {
+        val currentGeminiModelId = conversation?.modelId?.takeIf { it.startsWith("gemini-") } ?: activeGeminiModelId
+        geminiModelPickerItems(
+          selectedModelId = currentGeminiModelId,
+          onSelectModel = {
+            onSelectModel(it)
+            onDismiss()
+          },
+        )
+        item(key = "gemini_thinking_level") {
+          Spacer(Modifier.height(4.dp))
+          Text(
+            text = "Mức độ suy luận",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 6.dp),
+          ) {
+            GeminiThinkingMode.entries.forEach { mode ->
+              val selected = geminiThinkingLevel == mode
+              Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                onClick = { onSelectGeminiThinkingLevel(mode) },
+                modifier = Modifier.testTag("chat_thinking_${mode.name.lowercase()}"),
+              ) {
+                Text(
+                  text = mode.labelVi,
+                  style = MaterialTheme.typography.labelSmall,
+                  color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                  modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                )
+              }
+            }
+          }
+          val hint = if (currentGeminiModelId == GEMINI_PRIMARY_MODEL && geminiThinkingLevel == GeminiThinkingMode.MINIMAL) {
+            "Gemini 4 Hydrogen tự dùng mức Thấp để tránh lỗi 400."
+          } else {
+            geminiThinkingLevel.summaryVi
+          }
+          Text(
+            text = hint,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 4.dp),
+          )
+        }
       }
 
       item {

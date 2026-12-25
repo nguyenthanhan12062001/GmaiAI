@@ -113,6 +113,37 @@ class MailSafetyRulesTest {
     val flowErr = MailSafetyRules.formatAiError(null, "Flow invariant is violated: Emission from another coroutine", "Gemini")
     assertTrue(flowErr.isRetryable)
     assertTrue(flowErr.title.contains("luồng"))
+    assertTrue(flowErr.suggestKiloAuto)
+    assertFalse(flowErr.suggestGemini)
+  }
+
+  @Test
+  fun formatAiErrorFormatsGeminiAppCheckBadRequest404RateLimitAndTimeoutWithoutSuggestingGemini() {
+    val appCheck = MailSafetyRules.formatAiError(null, "HTTP 403 App Check token is invalid", "Gemini")
+    assertTrue(appCheck.title.contains("App Check"))
+    assertTrue(appCheck.suggestKiloAuto)
+    assertFalse(appCheck.suggestGemini)
+
+    val badReq = MailSafetyRules.formatAiError(null, "HTTP 400 INVALID_ARGUMENT: unknown field", "Gemini")
+    assertTrue(badReq.title.contains("400"))
+    assertTrue(badReq.suggestKiloAuto)
+    assertFalse(badReq.suggestGemini)
+
+    val gemini404 = MailSafetyRules.formatAiError(null, "404 models/gemini-4-hydrogen is not found", "Gemini")
+    assertTrue(gemini404.title.contains("404"))
+    assertTrue(gemini404.suggestKiloAuto)
+    assertFalse(gemini404.suggestGemini)
+    assertFalse(gemini404.isRetryable)
+
+    val gemini429 = MailSafetyRules.formatAiError(null, "Quota exceeded (429)", "Gemini", isQuotaExhausted = true)
+    assertTrue(gemini429.suggestKiloAuto)
+    assertFalse(gemini429.suggestGemini)
+    assertFalse(gemini429.message.contains("chuyển sang Gemini"))
+
+    val geminiTimeout = MailSafetyRules.formatAiError(null, "Mô hình suy luận quá 25s chưa xuất câu trả lời.", "Gemini")
+    assertTrue(geminiTimeout.title.contains("Hết thời gian"))
+    assertTrue(geminiTimeout.suggestKiloAuto)
+    assertFalse(geminiTimeout.suggestGemini)
   }
 
   @Test

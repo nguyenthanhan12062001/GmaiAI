@@ -179,6 +179,8 @@ enum class LocalRuleAction(val labelVi: String) {
   STAR("Gắn dấu sao"),
   ARCHIVE("Lưu trữ"),
   APPLY_LABEL("Gắn nhãn"),
+  MARK_IMPORTANT("Đánh dấu quan trọng"),
+  TRASH("Chuyển thùng rác"),
 }
 
 @Serializable

@@ -4,9 +4,10 @@ Tài liệu này mô tả cách vận hành thực tế trên Google Cloud / Git
 
 ## 1. Cấu hình hiện tại trong AI Studio
 - **Package Name:** `com.nexo.mailai`
-- **Firebase Project ID:** `gen-lang-client-0017548430` (Number: `282392356033`)
+- **Firebase Project ID:** `gen-lang-client-0545646447` (Number: `580539902535`)
+- **OAuth Clients (trong `app/google-services.json`):** Đã có sẵn Android OAuth client (`client_type: 1`, SHA-1 `08:E4:3A:D0:68:89:71:E5:EC:12:4B:BA:4F:51:84:F0:C7:24:36:CF`) và Web OAuth client (`client_type: 3`).
 - **OAuth Scopes:** `openid`, `email`, `profile`, `https://www.googleapis.com/auth/gmail.modify` (chỉ chuyển vào Thùng rác, không xóa vĩnh viễn).
-- **App Check:** `configureAppCheck(this, intent)` chạy trong `MainActivity.onCreate()` trước `setContent` (Debug dùng `DebugAppCheckProviderFactory` với `.commit()`; Release dùng `recaptcha_site_key`).
+- **App Check:** `configureAppCheck(this, intent)` chạy trong `MainActivity.onCreate()` trước `setContent` (Debug dùng `DebugAppCheckProviderFactory` với `.commit()`; Release dùng `recaptcha_site_key` trong `app/src/main/res/values/firebase_applet_config.xml`).
 
 ## 2. Chuyển sang dự án Google Cloud cá nhân (khi tự xuất bản)
 1. Tạo project mới trên Google Cloud Console, bật **Gmail API** và **Firebase AI Logic**.

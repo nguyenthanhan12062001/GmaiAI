@@ -1,3 +1,4 @@
+# IDE & Gradle
 *.iml
 .gradle
 .kotlin
@@ -9,11 +10,46 @@
 /.idea/navEditor.xml
 /.idea/assetWizardSettings.xml
 .DS_Store
-/build
 /captures
 .externalNativeBuild
 .cxx
 local.properties
+
+# Build outputs & binaries (all modules)
+/build
+**/build/
+*.apk
+*.aab
+/.build-outputs/
+
+# Secrets & signing keys
 .env
 debug.keystore
+/debug.keystore.base64
+*.jks
+*.keystore
+
+# AI Studio preview & internal workspace artifacts
 .android-preview/
+/.aistudio/
+
+# Reference code & attached reference assets (not part of the Android build)
+/public/
+
+# Unused legacy root config & completed scratch notes
+# (Active Firebase Android config lives in app/google-services.json and
+#  app/src/main/res/values/firebase_applet_config.xml)
+/firebase-applet-config.json
+/designsetting.md
+/fixloi.md
+/task.md
+/tietkiem.md
+/traodoi.md
+/upgrade.md
+/upgrade2.md
+
+# --- Files intentionally kept tracked ---
+# - app/google-services.json & app/src/main/res/values/firebase_applet_config.xml (required by CI builds)
+# - .env.example (required by Secrets Gradle Plugin in app/build.gradle.kts)
+# - version.json, workflow-manifest.json, CHANGELOG_BETA.md, CHANGELOG_STABLE.md (versioning & CI/CD)
+# - docs/, huongdan.md, README.md, scripts/, .github/, gradle/
